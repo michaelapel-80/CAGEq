@@ -9,7 +9,7 @@ import { fcHue } from "./fcColor";
 import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
 import { spectrumAt } from "./streams";
-import { accentRgb, createPhosphor, retuneForRelativeContrast } from "./phosphor";
+import { accentRgb, createPhosphor, retuneForRelativeContrast, substepWeights } from "./phosphor";
 import { tessellatedCapacity, tessellateSmooth, traceSmooth } from "./spline";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { FftSizeRow, type SpectrumData } from "./EqChart";
@@ -211,17 +211,6 @@ const STROKE_SMOOTH_TAU = 0.03;
 const SUBSTEP_HZ = 240;
 const SUBSTEP_MAX = 8;
 
-/** Each of a frame's `n` passes' share of its dose, oldest first: what is left of it at the frame's
- *  end, under the trail's decay (`tau`, s) over `h` s per pass — so the newest is the brightest,
- *  as on a display drawing every pass — normalised to sum to 1. */
-function substepWeights(n: number, h: number, tau: number, out: Float64Array): void {
-  let sum = 0;
-  for (let i = 0; i < n; i++) {
-    out[i] = Math.exp(-((n - 1 - i) * h) / tau);
-    sum += out[i];
-  }
-  for (let i = 0; i < n; i++) out[i] /= sum;
-}
 // Same fixed dBFS scale as EqChart's spectrum backdrop — consistent reading between the
 // Eq pane's backdrop and this standalone analyzer.
 const SPEC_TOP_DB = 0;

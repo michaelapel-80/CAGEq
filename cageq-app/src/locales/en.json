@@ -213,6 +213,8 @@
     "msPerDivHint": "{{total}} ms across the full width (10 divisions)",
     "trigFilter": "Trig filter",
     "trigFilterHint": "Low-pass cutoff applied before trigger edge detection, so the trigger locks onto the waveform's broad shape instead of jittering on fast content",
+    "ease": "Ease",
+    "easeHint": "Triggered: how quickly the trace changes over to each new picture, in ms. The picture changes only once per trigger period, so without easing a slow lock (deep bass, reverb tails) jumps in visible steps; 0 = off",
     "saveDefault": "Save as default",
     "deleteDefault": "Delete default",
     "deleteDefaultHint": "Delete your saved default (the Saved preset). Save again any time.",

@@ -8,7 +8,7 @@ import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector } from "./scopeTrigger";
 import { scopeReader } from "./streams";
 import type { ScopeReader } from "./scopeClock";
-import { accentRgb, createPhosphor, frameDoseMult, retuneForRelativeContrast, type TraceSegments } from "./phosphor";
+import { accentRgb, createPhosphor, frameDoseMult, retuneForRelativeContrast, substepWeights, type TraceSegments } from "./phosphor";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT, beamScale, noteScopeTube } from "./appZoom";
@@ -41,6 +41,7 @@ type Params = {
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
   bwLimit: number; // the GPU trace's bandwidth limit, a Gaussian low-pass this many px wide — 0 = off
   speedDim: number; // how much the GPU beam dims where it moves fast — 1 = a real beam's, 0 = a drawn line's
+  ease: number; // triggered: how fast the drawn trace eases to each new picture, ms (see SUBSTEP_HZ's doc) — 0 = off
   undistort: boolean;
   msPerDivIdx: number;
   trigger: boolean;
@@ -89,8 +90,9 @@ function boxBlur(src: Float32Array, dst: Float32Array, n: number, w: number): vo
 }
 // glow/beam/bloom/haze/saturation/contrast/headroom/bloomWhite/speedDim: tuned live on the GPU beam
 // in linear light (see PhosphorOptions' `linearLight`, `Phosphor.setTone`). Saturation lets a dense
-// trace's slow points roll off rather than standing out as dots; speedDim below 1 keeps dense
-// content a readable stroke rather than a speckle (see where it's applied).
+// trace's slow points roll off rather than standing out as dots. speedDim 1, the real beam's: it
+// was 0.75 to keep dense content a readable stroke rather than a speckle (see where it's applied),
+// which the triggered trace's easing (SUBSTEP_HZ's doc) now does better.
 // bwLimit off: dense content can get a bit grainy without it, which the tuning above mostly
 // mitigates, but a moving signal is harder to follow with it on. Left in as a setting.
 // triggerFilterHz 60: a lower cutoff locks more steadily (fewer harmonics to hop between). It used
@@ -113,7 +115,8 @@ const DEFAULTS: Params = {
   headroom: 8.0,
   bloomWhite: 0.25,
   bwLimit: 0.0,
-  speedDim: 0.75,
+  speedDim: 1.0,
+  ease: 8,
   undistort: true,
   msPerDivIdx: 4, // 5 ms/div × 10 = 50 ms
   trigger: true,
@@ -152,9 +155,9 @@ const REF_SIZE = 512; // beam width authored against this reference height, then
 /** localStorage keys: the detached time scope's own L/R vs mixdown and speed dimming (see `popMode`). */
 const POPOUT_MODE_KEY = "cageq-timescope-popout-mode";
 const POPOUT_SPEED_DIM_KEY = "cageq-timescope-popout-speed-dim";
-// The pop-out's speed dimming: the real beam's. The inline default (DEFAULTS.speedDim) is below 1
-// because a short tube packs dense content into a speckle; the pop-out has the room to draw it as
-// the beam actually would.
+// The pop-out's speed dimming, its own setting: the real beam's, as the inline default
+// (DEFAULTS.speedDim) is now too. That one was below 1 while a short tube packed dense content into
+// a speckle, until the triggered trace's easing took that over.
 const POPOUT_SPEED_DIM_DEFAULT = 1;
 const readStored = <T,>(key: string, parse: (v: string | null) => T, fallback: T): T => {
   try {
@@ -197,6 +200,30 @@ const PEAK_READING_STALE_MS = 50;
 // signal's brightness swung 20–26% RMS frame to frame (simulated against the old stream's
 // timing). Held up to TRACE_HOLD_MS; past that, or once the stream goes idle, the trace fades.
 const TRACE_HOLD_MS = 100;
+// Triggered, the picture can only change when a new trigger edge comes along — once per period of
+// whatever the trigger locks onto. Under a low sub-bass (the 18 Hz drop in a test jingle: a new
+// edge every ~43 ms) or a reverb tail's irregular lows, that's ~25 changes a second, and with a
+// short trail each one landed as a near-hard cut: it read as dropped frames although the lock was
+// right. So the drawn trace eases toward each new picture instead (exponentially, the Ease
+// setting's time constant, ms; 8 chosen live, after 15 on a side-by-side harness), drawn at the
+// shapes it passes through: the picture changes continuously between edges. Triggered pictures
+// line up at the trigger point, so consecutive ones differ mostly in shape, growing to the right —
+// where easing reads as change in place, not the morph it makes of a free-running window sliding
+// under it; free-run doesn't ease. Far from a real CRT, which jumps per sweep, but dense content
+// reads much clearer for it.
+//
+// The in-between shapes are drawn as passes sharing the frame's dose (`substepWeights`), as
+// SpectrumScope draws its trace's: at least one per 1/SUBSTEP_HZ of the frame, and as many more as
+// it takes for no pass to move more than half the beam's width from the last (PASS_SPACING), so
+// the motion smears instead of standing as separate lines. A rate alone wasn't enough: at 240 Hz,
+// one pass a frame, a big change still left distinct lines, most of all on the pop-out's big tube
+// (the same change, more pixels). A pass is the whole trace built again (0.15-0.6 ms of CPU a
+// lane, inline to pop-out at 10 ms/div, measured), so the count is capped by its measured cost at
+// PASS_BUDGET of the frame's time, and at PASS_MAX.
+const SUBSTEP_HZ = 240;
+const PASS_SPACING = 0.5;
+const PASS_BUDGET = 0.25;
+const PASS_MAX = 16;
 // Peak *detection* takes the K-th largest rectified sample in the block, not the plain max and
 // not a windowed/smoothed value — a sustained tone has many samples near its own peak, one every
 // cycle for as long as it lasts, scattered across the whole block rather than adjacent; an
@@ -549,6 +576,15 @@ export function TimeScope({
     let bwKernel = new Float32Array(0);
     let bwKernelSigma = -1;
     let dispRBuf = new Float64Array(0);
+    // The eased trace (the Ease setting), per channel, and when it was last stepped: one that has
+    // gone unused (a timebase change, free-run, a quiet spell) snaps to the next picture.
+    let easeL = new Float64Array(0);
+    let easeR = new Float64Array(0);
+    let easeN = 0;
+    let easeAt = -Infinity;
+    const passWeights = new Float64Array(PASS_MAX); // substepWeights' output, reused
+    // One pass's CPU time (ms, a moving average), for the pass budget (PASS_BUDGET).
+    let passMs = 0.3;
 
     // Triggering: a circular buffer of the (possibly undistorted) display samples, plus a parallel
     // buffer of a lowpass-filtered mono trigger-detector value at the same indices — both written
@@ -774,12 +810,52 @@ export function TimeScope({
       // backend's emission size, and (when triggered) anchored at the found edge rather than
       // "whatever just arrived".
       if (isNew && dispL && dispR && dispN >= 2) {
-        // L/R: one path per channel/lane. Mixdown: one path, mono sum, the single full-height lane.
-        const valueAt = (i: number, lane: number): number => (mode === "mix" ? (dispL![i] + dispR![i]) / 2 : lane === 0 ? dispL![i] : dispR![i]);
+        // Triggered: ease toward this picture (the Ease setting) in `passes` steps, each drawn.
+        // Free-run, or Ease 0: the picture itself, once. The 8-bit fallback eases, in one pass.
+        const easing = p.trigger && p.ease > 0;
         // The width it has inline at the design size, however much bigger the tube is on screen —
         // a maximised window, or the detached one (see `beamScale`).
         const lineWidth = Math.max(0.6, p.beam * (H / REF_SIZE) * beamScale(fillRef.current, tubeRef.current));
+        if (easing && (easeN !== dispN || now - easeAt > TRACE_HOLD_MS)) {
+          if (easeL.length < dispN) {
+            easeL = new Float64Array(dispN);
+            easeR = new Float64Array(dispN);
+          }
+          easeL.set(dispL.subarray(0, dispN));
+          easeR.set(dispR.subarray(0, dispN));
+          easeN = dispN;
+        }
+        if (easing) easeAt = now;
+        let passes = 1;
+        if (easing && !ctx) {
+          // How far the trace moves this frame where it moves most, px (see SUBSTEP_HZ's doc).
+          let gap = 0;
+          for (let i = 0; i < dispN; i++) gap = Math.max(gap, Math.abs(dispL[i] - easeL[i]), Math.abs(dispR[i] - easeR[i]));
+          let amp = 0;
+          for (const ln of lanes) amp = Math.max(amp, ln.amp);
+          const moved = gap * amp * (1 - Math.exp(-dt / (p.ease / 1000)));
+          const wanted = Math.max(Math.round(dt * SUBSTEP_HZ), Math.ceil(moved / Math.max(0.5, lineWidth * PASS_SPACING)));
+          const affordable = Math.floor((PASS_BUDGET * dt * 1000) / passMs);
+          passes = Math.max(1, Math.min(PASS_MAX, wanted, affordable));
+        }
+        const h = dt / passes;
+        if (passes > 1) substepWeights(passes, h, p.trailTau, passWeights);
+        const easeK = Math.exp(-h / (p.ease / 1000));
+        const tgtL = dispL;
+        const tgtR = dispR;
+        const easeStep = () => {
+          for (let i = 0; i < dispN; i++) {
+            easeL[i] = tgtL[i] + (easeL[i] - tgtL[i]) * easeK;
+            easeR[i] = tgtR[i] + (easeR[i] - tgtR[i]) * easeK;
+          }
+        };
+        // What the passes draw: the eased trace, or the picture itself.
+        const curL = easing ? easeL : dispL;
+        const curR = easing ? easeR : dispR;
+        // L/R: one path per channel/lane. Mixdown: one path, mono sum, the single full-height lane.
+        const valueAt = (i: number, lane: number): number => (mode === "mix" ? (curL[i] + curR[i]) / 2 : lane === 0 ? curL[i] : curR[i]);
         if (ctx) {
+          if (easing) easeStep();
           const paths = lanes.map(() => new Path2D());
           for (let lane = 0; lane < lanes.length; lane++) {
             const { cy, amp } = lanes[lane];
@@ -846,51 +922,57 @@ export function TimeScope({
             bwKernelSigma = bwSigma;
           }
           let o = 0;
-          for (let lane = 0; lane < lanes.length; lane++) {
-            const { cy, amp } = lanes[lane];
-            const src = bwOn ? laneRaw : laneVals;
-            for (let k = 0; k < padded; k++) src[k] = valueAt(Math.min(dispN - 1, Math.max(0, k - LANCZOS_A)), lane);
-            if (bwBoxes) {
-              boxBlur(laneRaw, laneTmp, padded, bwBoxes[0]);
-              boxBlur(laneTmp, laneRaw, padded, bwBoxes[1]);
-              boxBlur(laneRaw, laneVals, padded, bwBoxes[2]);
-            } else if (bwOn) {
-              // The window's ends held beyond it, as the padding already is.
-              const r = (bwKernel.length - 1) / 2;
-              for (let k = 0; k < padded; k++) {
-                let v = 0;
-                for (let j = -r; j <= r; j++) v += bwKernel[j + r] * laneRaw[Math.min(padded - 1, Math.max(0, k + j))];
-                laneVals[k] = v;
+          const built = performance.now();
+          for (let pass = 0; pass < passes; pass++) {
+            if (easing) easeStep();
+            const passGlow = p.glow * (passes > 1 ? passWeights[pass] : 1);
+            for (let lane = 0; lane < lanes.length; lane++) {
+              const { cy, amp } = lanes[lane];
+              const src = bwOn ? laneRaw : laneVals;
+              for (let k = 0; k < padded; k++) src[k] = valueAt(Math.min(dispN - 1, Math.max(0, k - LANCZOS_A)), lane);
+              if (bwBoxes) {
+                boxBlur(laneRaw, laneTmp, padded, bwBoxes[0]);
+                boxBlur(laneTmp, laneRaw, padded, bwBoxes[1]);
+                boxBlur(laneRaw, laneVals, padded, bwBoxes[2]);
+              } else if (bwOn) {
+                // The window's ends held beyond it, as the padding already is.
+                const r = (bwKernel.length - 1) / 2;
+                for (let k = 0; k < padded; k++) {
+                  let v = 0;
+                  for (let j = -r; j <= r; j++) v += bwKernel[j + r] * laneRaw[Math.min(padded - 1, Math.max(0, k + j))];
+                  laneVals[k] = v;
+                }
               }
-            }
-            let x0 = 0;
-            let y0 = cy - laneVals[LANCZOS_A] * amp;
-            for (let i = 0; i < dispN - 1; i++) {
-              // Pieces by the chord's on-screen length (the reconstructed path is close to it).
-              const yEnd = cy - laneVals[i + 1 + LANCZOS_A] * amp;
-              const n = Math.min(maxPieces, Math.max(1, Math.ceil(Math.hypot(step, yEnd - y0) / PIECE_PX)));
-              if (o + 5 * n > segData.length) {
-                const grown = new Float32Array(Math.max(2 * segData.length, o + 5 * n, 5 * lanes.length * (dispN - 1)));
-                grown.set(segData.subarray(0, o));
-                segData = grown;
-              }
-              const pieceDx = step / n;
-              for (let j = 1; j <= n; j++) {
-                let y1 = yEnd;
-                if (j < n) y1 = cy - lanczosAt(laneVals, i, lanczosRow(j / n)) * amp;
-                const x1 = (i + j / n) * step;
-                segData[o] = x0;
-                segData[o + 1] = y0;
-                segData[o + 2] = x1;
-                segData[o + 3] = y1;
-                const len = Math.hypot(x1 - x0, y1 - y0); // never zero: x always moves
-                segData[o + 4] = p.glow * (p.speedDim === 1 ? pieceDx / len : Math.pow(pieceDx / len, p.speedDim));
-                o += 5;
-                x0 = x1;
-                y0 = y1;
+              let x0 = 0;
+              let y0 = cy - laneVals[LANCZOS_A] * amp;
+              for (let i = 0; i < dispN - 1; i++) {
+                // Pieces by the chord's on-screen length (the reconstructed path is close to it).
+                const yEnd = cy - laneVals[i + 1 + LANCZOS_A] * amp;
+                const n = Math.min(maxPieces, Math.max(1, Math.ceil(Math.hypot(step, yEnd - y0) / PIECE_PX)));
+                if (o + 5 * n > segData.length) {
+                  const grown = new Float32Array(Math.max(2 * segData.length, o + 5 * n, 5 * passes * lanes.length * (dispN - 1)));
+                  grown.set(segData.subarray(0, o));
+                  segData = grown;
+                }
+                const pieceDx = step / n;
+                for (let j = 1; j <= n; j++) {
+                  let y1 = yEnd;
+                  if (j < n) y1 = cy - lanczosAt(laneVals, i, lanczosRow(j / n)) * amp;
+                  const x1 = (i + j / n) * step;
+                  segData[o] = x0;
+                  segData[o + 1] = y0;
+                  segData[o + 2] = x1;
+                  segData[o + 3] = y1;
+                  const len = Math.hypot(x1 - x0, y1 - y0); // never zero: x always moves
+                  segData[o + 4] = passGlow * (p.speedDim === 1 ? pieceDx / len : Math.pow(pieceDx / len, p.speedDim));
+                  o += 5;
+                  x0 = x1;
+                  y0 = y1;
+                }
               }
             }
           }
+          passMs += ((performance.now() - built) / passes - passMs) * 0.1;
           heldSegs = { data: segData, count: o / 5, width: lineWidth, rgb: [ar, ag, ab], round: true };
           phos.addSegments!(heldSegs);
         }
@@ -948,7 +1030,7 @@ export function TimeScope({
       setPopSpeedDimStored(POPOUT_SPEED_DIM_DEFAULT);
     }
   };
-  type NumKey = "trailTau" | "tail" | "glow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "bwLimit" | "speedDim" | "triggerFilterHz";
+  type NumKey = "trailTau" | "tail" | "glow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "bwLimit" | "speedDim" | "triggerFilterHz" | "ease";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.01, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
@@ -963,6 +1045,7 @@ export function TimeScope({
     { key: "bwLimit", label: t("scope.bwLimit"), hint: t("scope.bwLimitHint"), min: 0, max: 3, step: 0.1 },
     { key: "speedDim", label: t("scope.speedDim"), hint: t("scope.speedDimHint"), min: 0, max: 1, step: 0.05 },
     { key: "triggerFilterHz", label: t("scope.trigFilter"), hint: t("scope.trigFilterHint"), min: 20, max: 1000, step: 10 },
+    { key: "ease", label: t("scope.ease"), hint: t("scope.easeHint"), min: 0, max: 60, step: 1 },
   ];
   const msPerDiv = MS_PER_DIV_STEPS[params.msPerDivIdx] ?? MS_PER_DIV_STEPS[0];
 

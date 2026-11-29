@@ -1983,6 +1983,20 @@ const GLOW_REF_WINDOW_S = 0.0188;
  * `tauRef / trailTau`: Trail/Glow orthogonality — steady-state brightness would otherwise grow
  * with the trail's length; `tauRef` is the view's own anchor (a real 100 ms in each).
  */
+/** Each of a frame's `n` substep passes' share of its dose, oldest first: what is left of it at the
+ *  frame's end, under the trail's decay (`tau`, s) over `h` s per pass — so the newest is the
+ *  brightest, as on a display drawing every pass — normalised to sum to 1. For a view that draws a
+ *  moving trace several times a frame (SpectrumScope, TimeScope), so its motion smears as a faster
+ *  display would show it, at the brightness one pass per frame would have. */
+export function substepWeights(n: number, h: number, tau: number, out: Float64Array): void {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    out[i] = Math.exp(-((n - 1 - i) * h) / tau);
+    sum += out[i];
+  }
+  for (let i = 0; i < n; i++) out[i] /= sum;
+}
+
 export function windowDoseMult(dt: number, trailTau: number, tauRef: number): number {
   return dt > 0 ? (DOSE_REF_DT / dt) * GLOW_REF_WINDOW_S * GLOW_REF_HZ * (tauRef / trailTau) : 0;
 }

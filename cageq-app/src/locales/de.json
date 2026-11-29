@@ -213,6 +213,8 @@
     "msPerDivHint": "{{total}} ms über die volle Breite (10 Teile)",
     "trigFilter": "Trigger-Filter",
     "trigFilterHint": "Tiefpass-Grenzfrequenz vor der Trigger-Flankenerkennung, damit der Trigger die grobe Signalform erfasst statt bei schnellen Anteilen zu flattern",
+    "ease": "Übergang",
+    "easeHint": "Getriggert: wie schnell die Spur zu jedem neuen Bild übergeht, in ms. Das Bild ändert sich nur einmal pro Trigger-Periode, daher springt es ohne Übergang bei langsamem Einrasten (tiefer Bass, Hallfahnen) in sichtbaren Stufen; 0 = aus",
     "saveDefault": "Als Standard speichern",
     "deleteDefault": "Standard löschen",
     "deleteDefaultHint": "Den gespeicherten Standard (das Preset „Gespeichert“) löschen. Jederzeit wieder speicherbar.",
