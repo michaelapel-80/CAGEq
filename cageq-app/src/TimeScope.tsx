@@ -95,10 +95,13 @@ function boxBlur(src: Float32Array, dst: Float32Array, n: number, w: number): vo
 // which the triggered trace's easing (SUBSTEP_HZ's doc) now does better.
 // bwLimit off: dense content can get a bit grainy without it, which the tuning above mostly
 // mitigates, but a moving signal is harder to follow with it on. Left in as a setting.
-// triggerFilterHz 60: a lower cutoff locks more steadily (fewer harmonics to hop between). It used
-// to sit at 120 because low cutoffs stopped triggering at all: the filtered waveform shrinks, and
-// any near-DC content then held it clear of the zero level. The AC-coupled level (scopeTrigger.ts)
-// removed that, so it now triggers reliably down to the knob's 20 Hz minimum.
+// triggerFilterHz 120: a lower cutoff locks more steadily (fewer harmonics to hop between), but
+// also follows fewer and slower edges — under deep bass the picture changes only once per long
+// period. It was 120 once because low cutoffs stopped triggering at all (the filtered waveform
+// shrinks, and near-DC content held it clear of the zero level); the AC-coupled level
+// (scopeTrigger.ts) removed that and it went to 60. Back at 120, live, since the triggered trace
+// eases between pictures (SUBSTEP_HZ's doc): mostly smoother, and the easing makes the occasional
+// hop to the next harmonic far less jarring. Triggers reliably down to the knob's 20 Hz minimum.
 //
 // trailTau/tail/glow: the Fast preset's values. The steady trigger leaves no smear for a trail to
 // hide, so an instant, unsmeared trace is the better first view; the former defaults live on as
@@ -120,7 +123,7 @@ const DEFAULTS: Params = {
   undistort: true,
   msPerDivIdx: 4, // 5 ms/div × 10 = 50 ms
   trigger: true,
-  triggerFilterHz: 60,
+  triggerFilterHz: 120,
   mode: "mix",
 };
 // Curated Trail/Tail/Glow combinations — see SpectrumScope's own PRESETS doc for the full
