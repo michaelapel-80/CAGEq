@@ -1,14 +1,14 @@
-Smooth, steady instruments at any refresh rate.
+A clearer oscilloscope on dense and bass-heavy content.
 
-- **Changed:** the oscilloscope, vectorscope and level meter now play their audio out on a steady
-  clock, in step with what you hear, instead of drawing it in bursts as it arrives. Motion is even
-  from frame to frame on 60, 144 and 240 Hz displays alike.
-- **Changed:** all instruments time their frames by the display's own refresh, so motion and
-  brightness no longer wobble slightly from frame to frame.
-- **Changed:** the vectorscope's and the meter's beam is drawn as one continuous path, without
-  the tiny gap it used to leave every few milliseconds.
-- **Fixed:** the spectrum analyzer's trace moved unevenly (most visible on a sweep): its updates
-  now land evenly, in step with the other instruments.
-- **Fixed:** with the detached scope windows open, memory use could climb to gigabytes, with
-  stutters while it was cleaned up. The instruments now get their audio data through shared
-  memory, which costs next to nothing.
+- **Changed:** the triggered oscilloscope now eases its trace from one picture to the next instead
+  of jumping. Under deep bass or a reverb tail the picture can only change a couple of dozen times
+  a second, which used to look like dropped frames; it now moves smoothly, and dense content reads
+  much clearer. A new Ease setting controls it (0 turns it off).
+- **Changed:** shorter, crisper oscilloscope trail presets, and the beam's speed dimming is back to
+  a real beam's by default.
+- **Fixed:** the oscilloscope could freeze for a moment when its trigger lost the signal; it now
+  free-runs until the next trigger, as a scope's auto mode does. Changing the trigger filter no
+  longer briefly unsettles the lock.
+- **Fixed:** the level meter's top edge now shows on music instead of reading soft and low.
+- **Fixed:** the spectrum backdrop behind the EQ curves stayed blurry in a large or full-screen
+  window; it's drawn at the screen's resolution now.
