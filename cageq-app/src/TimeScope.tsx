@@ -102,8 +102,8 @@ function boxBlur(src: Float32Array, dst: Float32Array, n: number, w: number): vo
 // hide, so an instant, unsmeared trace is the better first view; the former defaults live on as
 // the Smooth preset.
 const DEFAULTS: Params = {
-  trailTau: 0.02,
-  tail: 3,
+  trailTau: 0.01,
+  tail: 9,
   glow: 0.8,
   beam: 0.6,
   bloom: 0.35,
@@ -129,8 +129,8 @@ const DEFAULTS: Params = {
 // longer crushed to black. All three tuned live in linear light. In button order, shortest
 // persistence first.
 const PRESETS = {
-  fast: { trailTau: 0.02, tail: 3, glow: 0.8 },
-  smooth: { trailTau: 0.04, tail: 6, glow: 0.8 },
+  fast: { trailTau: 0.01, tail: 9, glow: 0.8 },
+  smooth: { trailTau: 0.02, tail: 12, glow: 0.8 },
   distribution: { trailTau: 0.8, tail: 64, glow: 4.0 },
 } satisfies Record<string, Pick<Params, "trailTau" | "tail" | "glow">>;
 // Stored settings from before the GPU beam's linear light (v1): glow, bloom and haze meant
@@ -950,7 +950,7 @@ export function TimeScope({
   };
   type NumKey = "trailTau" | "tail" | "glow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "bwLimit" | "speedDim" | "triggerFilterHz";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
-    { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.02, max: 2.0, step: 0.01 },
+    { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.01, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
     { key: "glow", label: t("scope.glow"), hint: t("scope.glowHint"), min: 0.02, max: 12, step: 0.02 },
     { key: "beam", label: t("scope.beam"), hint: t("scope.beamHint"), min: 0.1, max: 8, step: 0.05 },
