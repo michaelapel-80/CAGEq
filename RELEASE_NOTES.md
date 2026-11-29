@@ -6,6 +6,8 @@ A clearer oscilloscope on dense and bass-heavy content.
   much clearer. A new Ease setting controls it (0 turns it off).
 - **Changed:** shorter, crisper oscilloscope trail presets, and the beam's speed dimming is back to
   a real beam's by default.
+- **Changed:** the oscilloscope's trigger filter defaults to 120 Hz again, which with the easing
+  above locks more smoothly on most music.
 - **Fixed:** the oscilloscope could freeze for a moment when its trigger lost the signal; it now
   free-runs until the next trigger, as a scope's auto mode does. Changing the trigger filter no
   longer briefly unsettles the lock.
