@@ -15,6 +15,7 @@
 use serde::Serialize;
 
 pub mod signal;
+pub mod tunable;
 pub mod true_peak;
 
 /// One meter reading, pushed to the UI ~60×/s (every `TICK`). Plain data, so it's
@@ -255,6 +256,12 @@ mod windows_impl {
     /// the 100 ms buffer floor (see BUFFER_FLOOR_HNS), the fade, and margin. Replaces a fixed
     /// 200 ms sleep: the stream drains in however long its own queue lasts, usually well under.
     const DRAIN_MAX: Duration = Duration::from_millis(300);
+
+    /// How much audio the tunable tone keeps queued ahead of the device. It refills to this rather
+    /// than to the whole (100 ms floor) buffer, because everything queued is latency between a
+    /// scrub and hearing it; the buffer's size stays as headroom for a refill that runs late. On
+    /// top of this comes the oscillator's own playout delay (`tunable::PLAYOUT_DELAY_SECS`).
+    const TONE_LEAD_SECS: f64 = 0.02;
 
     /// The manual stop's fade-out gain `frames_since` frames after the stop, of a fade
     /// `fade_frames` long: linear from 1 down, `None` once it's done.
@@ -748,11 +755,14 @@ mod windows_impl {
     /// safe fixed pink-noise player (the render counterpart to the loopback — the app's Self-test
     /// plays this through EqAPO while the loopback captures the result, to prove end-to-end that
     /// the EQ chain is actually applying corrections), or [`start_generator`](Self::start_generator),
-    /// the general-purpose test-tone generator behind the in-app window. Either way, level is
-    /// faded in and the caller stops it when done.
+    /// the general-purpose test-tone generator behind the in-app window, or
+    /// [`start_tunable`](Self::start_tunable), the sine the UI retunes live (see
+    /// [`crate::tunable`]). Either way, level is faded in and the caller stops it when done.
     pub struct TestSignal {
         stop: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
+        /// The tunable tone's live controls; `None` for the other two kinds.
+        tone: Option<Arc<crate::tunable::ToneControl>>,
     }
 
     impl TestSignal {
@@ -768,7 +778,7 @@ mod windows_impl {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(TestSignal { stop, handle: Some(handle) })
+            Ok(TestSignal { stop, handle: Some(handle), tone: None })
         }
 
         pub fn stop(mut self) {
@@ -805,7 +815,31 @@ mod windows_impl {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            Ok(TestSignal { stop, handle: Some(handle) })
+            Ok(TestSignal { stop, handle: Some(handle), tone: None })
+        }
+
+        /// Start the tunable tone at `hz`, fading in to `gain` (linear), on `endpoint_id` (or the
+        /// default render endpoint) until [`stop`](Self::stop). Retune it with
+        /// [`tone`](Self::tone); `hz`/`gain` are taken as given, so the caller clamps them.
+        pub fn start_tunable(endpoint_id: Option<String>, hz: f64, gain: f32) -> Result<TestSignal, String> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = stop.clone();
+            let control = Arc::new(crate::tunable::ToneControl::new(gain));
+            let control_thread = control.clone();
+            let handle = thread::Builder::new()
+                .name("cageq-tunabletone".into())
+                .spawn(move || {
+                    if let Err(e) = render_tunable(endpoint_id, hz, &control_thread, &stop_thread) {
+                        eprintln!("[cageq-monitor] tunable tone ended: {e}");
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(TestSignal { stop, handle: Some(handle), tone: Some(control) })
+        }
+
+        /// The tunable tone's live controls, if this is one.
+        pub fn tone(&self) -> Option<&crate::tunable::ToneControl> {
+            self.tone.as_deref()
         }
 
         fn shutdown(&mut self) {
@@ -874,6 +908,90 @@ mod windows_impl {
             let frames = buf.len() / block_align;
             if frames > 0 {
                 render.write_to_device(frames, &buf, None)?;
+            }
+        }
+        let _ = audio_client.stop_stream();
+        Ok(())
+    }
+
+    /// Render the tunable tone (`crate::tunable`) out the endpoint until `stop`, retuned live
+    /// through `control`. Shared mode, like every app's audio, so it passes through CAGEq's own
+    /// APO and is heard corrected.
+    ///
+    /// Unlike the other two render loops this one doesn't fill the whole buffer each pass: it keeps
+    /// [`TONE_LEAD_SECS`] queued, since anything queued is latency between a scrub and hearing it.
+    /// Events are drained once per pass, so each is seen at most one pass (~1 ms) after it
+    /// arrives; the oscillator's playout delay absorbs that along with the IPC's own. A stop
+    /// aims the level at 0 and ends once the glide has got there.
+    fn render_tunable(
+        endpoint_id: Option<String>,
+        start_hz: f64,
+        control: &crate::tunable::ToneControl,
+        stop: &AtomicBool,
+    ) -> Result<(), Box<dyn Error>> {
+        use crate::tunable::TunableSine;
+
+        initialize_mta().ok()?;
+        let enumerator = DeviceEnumerator::new()?;
+        let device = resolve_device(&enumerator, &endpoint_id)?;
+        let mut audio_client = device.get_iaudioclient()?;
+        let mix = audio_client.get_mixformat()?;
+        let rate = mix.get_samplespersec();
+        let channels = mix.get_nchannels();
+        let desired = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, channels as usize, None);
+        let block_align = desired.get_blockalign() as usize;
+        let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: safe_buffer_hns(&audio_client)? };
+        audio_client.initialize_client(&desired, &Direction::Render, &mode)?;
+        let render = audio_client.get_audiorenderclient()?;
+        let buffer_frames = audio_client.get_buffer_size()? as usize;
+        let lead = ((TONE_LEAD_SECS * rate as f64) as usize).clamp(1, buffer_frames);
+
+        let mut tone = TunableSine::new(rate as f64, start_hz);
+        let mut events = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
+        audio_client.start_stream()?;
+        // A device that stops taking frames would otherwise hold the fade-out open forever.
+        let mut stop_deadline: Option<Instant> = None;
+        loop {
+            if stop_deadline.is_none() && stop.load(Ordering::Relaxed) {
+                stop_deadline = Some(Instant::now() + DRAIN_MAX);
+            }
+            if stop_deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            events.clear();
+            control.drain_into(&mut events);
+            for e in &events {
+                tone.retune(e.at_ms, e.hz);
+            }
+            let want = lead.saturating_sub(audio_client.get_current_padding()? as usize);
+            if want == 0 {
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            let gain = if stop_deadline.is_some() { 0.0 } else { control.gain() as f64 };
+            buf.clear();
+            for _ in 0..want {
+                // Same final ceiling as the generator's non-unsafe mode (-1 dBFS); the level
+                // itself is capped well below it by the caller.
+                let s = (tone.next(gain) as f32).clamp(-0.891, 0.891);
+                let bytes = s.to_le_bytes();
+                for _ in 0..channels {
+                    buf.extend_from_slice(&bytes);
+                }
+            }
+            render.write_to_device(buf.len() / block_align, &buf, None)?;
+            if stop_deadline.is_some() && tone.is_silent() {
+                break;
+            }
+        }
+
+        // Let the fade-out play before tearing down, as render_generator does.
+        let drain_until = Instant::now() + DRAIN_MAX;
+        while Instant::now() < drain_until {
+            match audio_client.get_current_padding() {
+                Ok(0) | Err(_) => break,
+                Ok(_) => thread::sleep(Duration::from_millis(2)),
             }
         }
         let _ = audio_client.stop_stream();
@@ -3354,6 +3472,14 @@ mod stub {
             _params: crate::signal::GeneratorParams,
         ) -> Result<TestSignal, String> {
             Err("test-signal playback is only available on Windows".to_string())
+        }
+
+        pub fn start_tunable(_endpoint_id: Option<String>, _hz: f64, _gain: f32) -> Result<TestSignal, String> {
+            Err("test-signal playback is only available on Windows".to_string())
+        }
+
+        pub fn tone(&self) -> Option<&crate::tunable::ToneControl> {
+            None
         }
 
         pub fn stop(self) {}

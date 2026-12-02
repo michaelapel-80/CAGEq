@@ -1200,6 +1200,55 @@ fn start_test_generator(req: GeneratorRequest, state: State<TestSignalState>) ->
     Ok(())
 }
 
+/// The tunable tone's level ceiling and floor (dBFS). The ceiling is the generator window's safe
+/// ceiling: a sine the user scrubs around is exactly the kind of signal a peak in the EQ can push
+/// hard, so it gets no unsafe mode.
+const TUNABLE_TONE_MAX_DBFS: f32 = cageq_monitor::signal::SAFE_PLAYBACK_CEILING_DBFS;
+const TUNABLE_TONE_MIN_DBFS: f32 = -80.0;
+
+/// `level_dbfs` clamped to the tunable tone's range, as a linear gain; non-finite reads as the floor.
+fn tunable_tone_gain(level_dbfs: f32) -> f32 {
+    let db = if level_dbfs.is_finite() { level_dbfs.clamp(TUNABLE_TONE_MIN_DBFS, TUNABLE_TONE_MAX_DBFS) } else { TUNABLE_TONE_MIN_DBFS };
+    10f32.powf(db / 20.0)
+}
+
+/// Start the tunable tone (`cageq_monitor::tunable`) on `device` at `hz`, replacing whatever test
+/// signal is playing (one slot, see `TestSignalState`). The frequency is clamped by the
+/// oscillator itself (10 Hz up to 24 kHz or 0.45 of the device rate); the level here.
+#[tauri::command]
+fn start_tunable_tone(device: Option<String>, hz: f64, level_dbfs: f32, state: State<TestSignalState>) -> Result<(), String> {
+    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(existing) = guard.take() {
+        existing.stop_detached(); // see stop_test_signal
+    }
+    *guard = Some(cageq_monitor::TestSignal::start_tunable(device, hz, tunable_tone_gain(level_dbfs))?);
+    Ok(())
+}
+
+/// Move the playing tunable tone to `hz`. `at_ms` is when the UI saw the pointer there, on the UI's
+/// own clock (`performance.now()` or an event's `timeStamp`): the oscillator replays the events at
+/// their own spacing rather than as they arrive (see `cageq_monitor::tunable`). A plain command
+/// so retunes run in the order they're sent. No-op unless the tunable tone is what's playing.
+#[tauri::command]
+fn retune_tunable_tone(at_ms: f64, hz: f64, state: State<TestSignalState>) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
+        tone.retune(at_ms, hz);
+    }
+    Ok(())
+}
+
+/// Set the playing tunable tone's level (glided, so a step doesn't click). No-op unless the
+/// tunable tone is what's playing.
+#[tauri::command]
+fn set_tunable_tone_level(level_dbfs: f32, state: State<TestSignalState>) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
+        tone.set_gain(tunable_tone_gain(level_dbfs));
+    }
+    Ok(())
+}
+
 /// Stop the self-test signal (idempotent — no-op if nothing is playing).
 ///
 /// Without waiting for it (`stop_detached`): a plain command runs on the thread every window's
@@ -1912,6 +1961,9 @@ pub fn run() {
             stream_heartbeat,
             start_test_signal,
             start_test_generator,
+            start_tunable_tone,
+            retune_tunable_tone,
+            set_tunable_tone_level,
             stop_test_signal,
             open_output_settings,
             list_targets,
