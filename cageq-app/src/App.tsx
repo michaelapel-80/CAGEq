@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
@@ -11,7 +11,7 @@ import { Band, composedCurveDb, expandHighPass, highPassFc, HP_DEFAULT, logGrid,
 import { EqChart, EQ_V_INSET_FRAC, Marker, PHASE_COLOR, PhaseCurve, RefCurve, Series, SpectrumData, SPEC_FFT_DEFAULT, SPEC_FFT_MIN, snapFftSize } from "./EqChart";
 import { ImpulseChart } from "./NerdCharts";
 import { appZoom, fitAppToWindow } from "./appZoom";
-import { ToneGrid } from "./ToneGrid";
+import { GAIN_MAX, GAIN_MIN, ToneGrid } from "./ToneGrid";
 import { ScrubNumber } from "./ScrubNumber";
 import { Meter } from "./Meter";
 import { spectrumStream } from "./streams";
@@ -20,6 +20,8 @@ import { TimeScope } from "./TimeScope";
 import { SpectrumScope } from "./SpectrumScope";
 import ApoSetup, { computeEngineReason, eqInSignalPath, type ApoSetupStatus } from "./ApoSetup";
 import { ExportDialog } from "./ExportDialog";
+import { ToneProbe, ToneToggle } from "./ToneProbe";
+import { tone } from "./toneStore";
 import "./App.css";
 
 type Headphone = { source: string; form_factor: string; name: string; path: string; rig: string };
@@ -239,6 +241,15 @@ type Solo = { stage: StageId; idx: number };
 // feature's own ask, narrow enough to isolate a single resonance while sweeping without being
 // fiddly to land on by ear. No principled ideal value; retune freely if it doesn't feel right.
 const SWEEP_Q = 8;
+// The band the tone probe's boost / cut buttons insert: narrow (about a third of an octave
+// wide), and a modest ±3 dB to start from — the point is to dial it in by ear from there.
+const TONE_BAND_Q = 5;
+const TONE_BAND_GAIN_DB = 3;
+/** A press near an existing narrow peak adds to it rather than stacking a second band on top:
+ *  within this many octaves of the tone, and at least this Q (a broad band there is shaping
+ *  something else, so the press gets a band of its own). */
+const TONE_MERGE_OCT = 1 / 6;
+const TONE_MERGE_MIN_Q = 2;
 /** Apply a solo to a stage set for the *applied* cascade only — never mutates the stored bands.
  *  Forces the soloed band's stage on and every other band in that stage off; other stages are
  *  untouched. The loudness match then recomputes the preamp for the reduced cascade (auto-gain). */
@@ -818,6 +829,19 @@ function App() {
   // the UI reacts to sweep being active — no band row to highlight, since there's no band — it only
   // ever needs to be read from the throttled apply loop below, so a plain ref is enough.
   const sweepFreqRef = useRef<number | null>(null);
+  // Tunable tone (toneStore.ts): whether it plays — subscribed to on its own, so a scrub's
+  // per-frame frequency changes don't re-render App — and the band it follows, if any. Following
+  // means the band's Fc edits retune it; a hand retune on the probe drops the link. Like solo, a
+  // band index, so it's dropped on any structural edit (dropAudition) and on a stage switch.
+  const toneOn = useSyncExternalStore(tone.subscribe, () => tone.get().on);
+  const [toneLink, setToneLink] = useState<Solo | null>(null);
+  const toneLinkRef = useRef<Solo | null>(null);
+  toneLinkRef.current = toneLink;
+  const unlinkTone = () => {
+    if (toneLinkRef.current == null) return;
+    toneLinkRef.current = null;
+    setToneLink(null);
+  };
   // Finding #1: active directives in config.txt outside CAGEq's block that stack on top of every
   // correction (e.g. EqAPO's fresh-install default preamp/example filters). Detected once after
   // load; surfaced passively (never a first-run modal) as a line + reversible review panel.
@@ -1554,6 +1578,7 @@ function App() {
     // once), but cheap to also cover: EqChart's own onPointerUp still fires normally afterward and
     // calls onFreqSweepEnd, which would otherwise write a now-pointless extra bandpass reapply.
     sweepFreqRef.current = null;
+    unlinkTone(); // the tone keeps playing where it is; band indices may have shifted under it
   };
   // A stage-tab switch exits the audition (the band isn't visible in another stage) and restores
   // the normal cascade — the one auto-exit that isn't already covered by an edit's own apply.
@@ -1561,7 +1586,15 @@ function App() {
   useEffect(() => {
     clearSolo();
     clearIsolate();
+    unlinkTone();
   }, [activeStage]);
+  // The tone follows the output device, and a stopped tone follows no band.
+  useEffect(() => {
+    tone.setDevice(deviceId || null);
+  }, [deviceId]);
+  useEffect(() => {
+    if (!toneOn) unlinkTone();
+  }, [toneOn]);
 
   // --- undo/redo history --------------------------------------------------------------------
   // Remember the state *before* the current gesture (the first edit since the last commit); a
@@ -1869,6 +1902,7 @@ function App() {
     try {
       setError("");
       await invoke("start_test_signal", { device: deviceId || null });
+      tone.replaced(); // the one test-signal slot now holds the self-test's noise
       // 1) measure the current correction, 2) bypass to Dry and measure the reference, 3) restore.
       const corrected = await capture(500, 1500); // fade-in + settle, then capture
       // With CAGEq's own engine active, the test signal has been playing through the device for
@@ -1979,6 +2013,66 @@ function App() {
     requestApply(0);
     commitHistory();
   };
+  // The tone probe's boost / cut: a narrow band at the tone's frequency in the active stage, which
+  // the tone then follows, so it can be dialled in by ear with the tone sitting on it. Pressed
+  // again near a narrow peak that's already there (the one the tone follows, or the nearest within
+  // TONE_MERGE_OCT), it steps that band's gain instead, so repeated presses don't stack bands.
+  const insertToneBand = (sign: 1 | -1) => {
+    if (dryActive || autoEqView) return;
+    const hz = tone.get().hz;
+    const bands = stages[activeStage].bands;
+    const link = toneLinkRef.current;
+    const usable = (f: CustomFilter | undefined): f is CustomFilter => !!f && f.kind === "Peaking" && !f.fixed && f.enabled !== false;
+    let merge = link && link.stage === activeStage && usable(bands[link.idx]) ? link.idx : -1;
+    if (merge < 0) {
+      let best = TONE_MERGE_OCT;
+      bands.forEach((f, i) => {
+        const oct = Math.abs(Math.log2(f.freq_hz / hz));
+        if (usable(f) && f.q >= TONE_MERGE_MIN_Q && oct <= best) {
+          best = oct;
+          merge = i;
+        }
+      });
+    }
+    if (merge >= 0) {
+      const band = bands[merge];
+      const gain_db = Math.max(GAIN_MIN, Math.min(GAIN_MAX, Math.round((band.gain_db + TONE_BAND_GAIN_DB * sign) * 10) / 10));
+      updateFilter(merge, { gain_db }, 0);
+      toneLinkRef.current = { stage: activeStage, idx: merge };
+      setToneLink({ stage: activeStage, idx: merge });
+      tone.retune(band.freq_hz);
+      return;
+    }
+    if (atMaxBands()) {
+      setError(tr("errors.tooManyBands", { max: MAX_BANDS }));
+      return;
+    }
+    captureBaseline();
+    dropAudition();
+    const idx = bands.length;
+    const freq_hz = Math.round(hz);
+    setStageBands(activeStage, (cf) => [...cf, { kind: "Peaking", freq_hz, gain_db: TONE_BAND_GAIN_DB * sign, q: TONE_BAND_Q }]);
+    markNewBand(idx, false);
+    toneLinkRef.current = { stage: activeStage, idx };
+    setToneLink({ stage: activeStage, idx });
+    requestApply(0);
+    commitHistory();
+  };
+  // A band strip's T: put the tone on that band (starting it if it's off) and follow its Fc;
+  // pressed again, stop the tone.
+  const toggleToneLink = (idx: number) => {
+    const band = stages[activeStage].bands[idx];
+    if (!band) return;
+    const cur = toneLinkRef.current;
+    if (tone.get().on && cur && cur.stage === activeStage && cur.idx === idx) {
+      tone.stop();
+      return;
+    }
+    toneLinkRef.current = { stage: activeStage, idx };
+    setToneLink({ stage: activeStage, idx });
+    if (tone.get().on) tone.retune(band.freq_hz);
+    else tone.start(deviceId || null, band.freq_hz);
+  };
   const updateFilter = (i: number, patch: Partial<CustomFilter>, delay = 0) => {
     captureBaseline();
     const iso = isolateRef.current;
@@ -1986,6 +2080,8 @@ function App() {
     const editingIso = iso != null && iso.stage === activeStage && iso.idx === i;
     const editingSolo = sol != null && sol.stage === activeStage && sol.idx === i;
     setStageBands(activeStage, (cf) => cf.map((f, j) => (j === i ? { ...f, ...patch } : f)));
+    const link = toneLinkRef.current;
+    if (patch.freq_hz != null && link != null && link.stage === activeStage && link.idx === i) tone.retune(patch.freq_hz);
     if (editingIso || editingSolo) {
       // Editing the audition band itself keeps it alive: the throttled apply re-reads the isolated
       // band's latest Fc/Q (sweeps the bandpass) or re-applies the soloed cascade with the edit.
@@ -3220,6 +3316,8 @@ function App() {
                     capture itself). Kept mounted with space reserved even when there's no `result`
                     yet, purely so the header row's height doesn't jump once one arrives. */}
                 {result && (
+                  <div className="row" style={{ gap: "0.5em", marginLeft: "auto", flexWrap: "nowrap" }}>
+                  <ToneToggle device={deviceId || null} />
                   <div className="chart-view" style={{ margin: 0 }} role="group" aria-label={tr("correction.domainAria")}>
                     {(
                       [
@@ -3240,6 +3338,7 @@ function App() {
                         {label}
                       </button>
                     ))}
+                  </div>
                   </div>
                 )}
               </div>
@@ -3384,6 +3483,14 @@ function App() {
                           hoverIdx: hoverBand,
                           onHover: setHoverBand,
                         }}
+                      />
+                    )}
+                    {(chartView === "eq" || spectrumView) && (
+                      <ToneProbe
+                        onInsert={insertToneBand}
+                        insertDisabled={dryActive || autoEqView || atMaxBands()}
+                        insertDisabledTitle={atMaxBands() ? tr("errors.tooManyBands", { max: MAX_BANDS }) : tr("tone.insertNeedsStage")}
+                        onDetach={unlinkTone}
                       />
                     )}
                     {/* "Emergency clipping protection" notice, overlaid top-left on the instrument (see
@@ -3542,6 +3649,8 @@ function App() {
                           onSolo={toggleSolo}
                           isolateIndex={isolate?.stage === activeStage ? isolate.idx : null}
                           onIsolate={toggleIsolate}
+                          toneIndex={toneOn && toneLink?.stage === activeStage ? toneLink.idx : null}
+                          onTone={toggleToneLink}
                           onInput={(i, patch) => updateFilter(i, patch, 70)}
                           onCommit={(i, patch) => updateFilter(i, patch, 0)}
                           onAdd={addFilter}

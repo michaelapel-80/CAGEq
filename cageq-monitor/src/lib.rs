@@ -821,10 +821,10 @@ mod windows_impl {
         /// Start the tunable tone at `hz`, fading in to `gain` (linear), on `endpoint_id` (or the
         /// default render endpoint) until [`stop`](Self::stop). Retune it with
         /// [`tone`](Self::tone); `hz`/`gain` are taken as given, so the caller clamps them.
-        pub fn start_tunable(endpoint_id: Option<String>, hz: f64, gain: f32) -> Result<TestSignal, String> {
+        pub fn start_tunable(endpoint_id: Option<String>, hz: f64, gain: f32, mode: crate::tunable::Mode) -> Result<TestSignal, String> {
             let stop = Arc::new(AtomicBool::new(false));
             let stop_thread = stop.clone();
-            let control = Arc::new(crate::tunable::ToneControl::new(gain));
+            let control = Arc::new(crate::tunable::ToneControl::new(gain, mode));
             let control_thread = control.clone();
             let handle = thread::Builder::new()
                 .name("cageq-tunabletone".into())
@@ -929,7 +929,7 @@ mod windows_impl {
         control: &crate::tunable::ToneControl,
         stop: &AtomicBool,
     ) -> Result<(), Box<dyn Error>> {
-        use crate::tunable::TunableSine;
+        use crate::tunable::TunableTone;
 
         initialize_mta().ok()?;
         let enumerator = DeviceEnumerator::new()?;
@@ -946,7 +946,8 @@ mod windows_impl {
         let buffer_frames = audio_client.get_buffer_size()? as usize;
         let lead = ((TONE_LEAD_SECS * rate as f64) as usize).clamp(1, buffer_frames);
 
-        let mut tone = TunableSine::new(rate as f64, start_hz);
+        let mut tone = TunableTone::new(rate as f64, start_hz);
+        tone.set_mode(control.mode());
         let mut events = Vec::new();
         let mut buf: Vec<u8> = Vec::new();
         audio_client.start_stream()?;
@@ -964,6 +965,7 @@ mod windows_impl {
             for e in &events {
                 tone.retune(e.at_ms, e.hz);
             }
+            tone.set_mode(control.mode());
             let want = lead.saturating_sub(audio_client.get_current_padding()? as usize);
             if want == 0 {
                 thread::sleep(Duration::from_millis(1));
@@ -3474,7 +3476,7 @@ mod stub {
             Err("test-signal playback is only available on Windows".to_string())
         }
 
-        pub fn start_tunable(_endpoint_id: Option<String>, _hz: f64, _gain: f32) -> Result<TestSignal, String> {
+        pub fn start_tunable(_endpoint_id: Option<String>, _hz: f64, _gain: f32, _mode: crate::tunable::Mode) -> Result<TestSignal, String> {
             Err("test-signal playback is only available on Windows".to_string())
         }
 

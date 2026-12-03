@@ -111,6 +111,8 @@
     "unsolo": "Solo aus – wieder die ganze Stufe hören",
     "isolate": "{{name}} isolieren – ein Bandpass nur dieser Region (alle anderen Filter aus)",
     "unisolate": "Isolieren aus – die volle Korrektur wiederherstellen",
+    "tone": "Ton auf {{name}} – ein Sinus bei seiner Fc, der ihr beim Bearbeiten folgt",
+    "untone": "Ton stoppen",
     "bandAt": "Band bei {{hz}}",
     "kindFixed": "{{macro}}-Macro ({{kind}}) – Typ ist fest",
     "kindCycle": "{{kind}} – zum Ändern des Typs klicken",
@@ -543,5 +545,27 @@
     "unavailable": "Benötigt CAGEqs eigene Audio-Engine — Equalizer APO berechnet seine eigenen (RBJ-)Filter.",
     "inactive": "Eingeschaltet, aber inaktiv: Equalizer APO ist die aktive Engine und berechnet seine eigenen (RBJ-)Filter. Wirkt mit CAGEqs eigener Engine.",
     "refitting": "Neuberechnung…"
+  },
+
+  "tone": {
+    "toggle": "Ton",
+    "toggleTitle": "Stimmbarer Testton: ein Sinus, den du durchs Spektrum ziehst, um Spitzen und Senken nach Gehör zu finden – durch die Korrektur hindurch gehört. Stimmen mit dem Griff auf der Frequenzachse oder ←/→ (Umschalt grob, Strg fein); Esc stoppt.",
+    "gripAria": "Tonfrequenz",
+    "gripTitle": "Ziehen, um den Ton zu stimmen, oder ←/→ (Umschalt grob, Strg fein). Esc stoppt ihn.",
+    "hzAria": "Tonfrequenz in Hz",
+    "levelAria": "Tonpegel in dBFS",
+    "addPeak": "Anheben",
+    "addNotch": "Absenken",
+    "addPeakTitle": "Bei der Tonfrequenz um 3 dB anheben: ein neues schmales Band oder ein Schritt nach oben am schmalen Band, das schon dort liegt; der Ton folgt ihm, während du es einstellst",
+    "addNotchTitle": "Bei der Tonfrequenz um 3 dB absenken: ein neues schmales Band oder ein Schritt nach unten am schmalen Band, das schon dort liegt; der Ton folgt ihm, während du es einstellst",
+    "insertNeedsStage": "Zum Hinzufügen eines Bands auf eine bearbeitbare Stufe (Fit, Content oder Tone) in Slot A oder B wechseln",
+    "waveAria": "Wellenform",
+    "sine": "Sinus",
+    "sineTitle": "Ein reiner Sinus: die schärfste Sonde für eine schmale Resonanz, aber sein Pegel ändert sich mit dem Sitz des Kopfhörers",
+    "noise": "Rauschband",
+    "noiseTitle": "Ein Terzband Rauschen bei gleicher Lautheit: stabiler von Sitz zu Sitz und näher am Klang von Musik",
+    "alternate": "Abwechseln",
+    "alternateTitle": "Die Sonde mit ihren Nachbarn abwechseln: Sonde, darunter, Sonde, darüber. Lauter als beide: eine Spitze bei der Sonde; leiser: eine Senke",
+    "spreadAria": "Abstand zu den Nachbarn, in Oktaven"
   }
 }

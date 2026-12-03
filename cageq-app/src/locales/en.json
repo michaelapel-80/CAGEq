@@ -111,6 +111,8 @@
     "unsolo": "Unsolo — hear the whole stage again",
     "isolate": "Isolate {{name}} — a bandpass of just this region (all other filters off)",
     "unisolate": "Stop isolating — restore the full correction",
+    "tone": "Tone on {{name}} — a sine at its Fc that follows it as you edit",
+    "untone": "Stop the tone",
     "bandAt": "band at {{hz}}",
     "kindFixed": "{{macro}} macro ({{kind}}) — type is fixed",
     "kindCycle": "{{kind}} — click to change type",
@@ -543,5 +545,27 @@
     "unavailable": "Needs CAGEq's own audio engine — Equalizer APO designs its own (RBJ) filters.",
     "inactive": "Switched on, but inactive: Equalizer APO is the active engine and designs its own (RBJ) filters. It takes effect with CAGEq's own engine.",
     "refitting": "re-fitting…"
+  },
+
+  "tone": {
+    "toggle": "Tone",
+    "toggleTitle": "Tunable test tone: a sine you sweep across the spectrum to find peaks and dips by ear, heard through the correction. Tune it with the grip on the frequency axis, or ←/→ (Shift coarse, Ctrl fine); Esc stops.",
+    "gripAria": "Tone frequency",
+    "gripTitle": "Drag to tune the tone, or use ←/→ (Shift coarse, Ctrl fine). Esc stops it.",
+    "hzAria": "Tone frequency in Hz",
+    "levelAria": "Tone level in dBFS",
+    "addPeak": "Boost",
+    "addNotch": "Cut",
+    "addPeakTitle": "Boost 3 dB at the tone's frequency: a new narrow band, or a step up on the narrow band already there; the tone follows it while you dial it in",
+    "addNotchTitle": "Cut 3 dB at the tone's frequency: a new narrow band, or a step down on the narrow band already there; the tone follows it while you dial it in",
+    "insertNeedsStage": "Switch to an editable stage (Fit, Content or Tone) on slot A or B to add a band",
+    "waveAria": "Waveform",
+    "sine": "Sine",
+    "sineTitle": "A pure sine: the sharpest probe for a narrow resonance, but its level moves with how the headphones sit",
+    "noise": "Noise band",
+    "noiseTitle": "A third-octave band of noise at the same loudness: steadier from fit to fit, and closer to how music sounds",
+    "alternate": "Alternate",
+    "alternateTitle": "Alternate the probe with its neighbours: probe, below, probe, above. Louder than both: a peak at the probe; quieter: a notch",
+    "spreadAria": "Distance to the neighbours, in octaves"
   }
 }

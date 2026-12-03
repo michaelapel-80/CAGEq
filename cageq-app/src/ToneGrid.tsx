@@ -67,14 +67,18 @@ export type ToneGridProps = {
   isolateIndex?: number | null;
   /** Toggle isolate for a band (its storage index). Shown only for peaking bands. */
   onIsolate?: (index: number) => void;
+  /** Tone: storage index of the band the tunable tone sits on (it follows that band's Fc), or null. */
+  toneIndex?: number | null;
+  /** Toggle the tone on a band (its storage index). Absent → no tone affordance. */
+  onTone?: (index: number) => void;
   /** Whether the kind cycle may offer HighPass — false while the slot already has one (App.tsx
    *  allows one per slot). Defaults to true. */
   allowHighPass?: boolean;
 };
 
 const KINDS: FilterKind[] = ["Peaking", "LowShelf", "HighShelf", "Tilt", "HighPass"];
-const GAIN_MIN = -20;
-const GAIN_MAX = 20;
+export const GAIN_MIN = -20;
+export const GAIN_MAX = 20;
 // Gain's tint ramps logarithmically from this floor (dB) up to full at ±GAIN_MAX — the same
 // log response Fc/Q already use, so a small boost/cut still registers (no linear dead zone).
 const GAIN_TINT_MIN_DB = 1;
@@ -154,6 +158,8 @@ export function ToneGrid({
   onSolo,
   isolateIndex,
   onIsolate,
+  toneIndex,
+  onTone,
   allowHighPass = true,
   onInput,
   onCommit,
@@ -259,6 +265,19 @@ export function ToneGrid({
                 onClick={() => onIsolate(i)}
               >
                 I
+              </button>
+            )}
+            {!readOnly && onTone && (
+              <button
+                type="button"
+                className={`tg-aud tg-aud-t${toneIndex === i ? " on" : ""}`}
+                disabled={disabled}
+                aria-pressed={toneIndex === i}
+                title={toneIndex === i ? t("bands.untone") : t("bands.tone", { name })}
+                aria-label={toneIndex === i ? t("bands.untone") : t("bands.tone", { name })}
+                onClick={() => onTone(i)}
+              >
+                T
               </button>
             )}
             {readOnly ? (

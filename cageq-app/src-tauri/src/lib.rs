@@ -1212,16 +1212,31 @@ fn tunable_tone_gain(level_dbfs: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// The tunable tone's waveform and alternation as the UI sends them: `noise` for a third-octave
+/// band instead of a sine, and `alternate` the neighbours' distance in octaves (`None`: steady).
+fn tunable_tone_mode(noise: bool, alternate: Option<f64>) -> cageq_monitor::tunable::Mode {
+    use cageq_monitor::tunable::{Mode, Wave};
+    Mode { wave: if noise { Wave::Noise } else { Wave::Sine }, alternate: alternate.filter(|s| s.is_finite()) }
+}
+
 /// Start the tunable tone (`cageq_monitor::tunable`) on `device` at `hz`, replacing whatever test
 /// signal is playing (one slot, see `TestSignalState`). The frequency is clamped by the
-/// oscillator itself (10 Hz up to 24 kHz or 0.45 of the device rate); the level here.
+/// oscillator itself (10 Hz up to 24 kHz or 0.45 of the device rate), the spread too; the level
+/// here.
 #[tauri::command]
-fn start_tunable_tone(device: Option<String>, hz: f64, level_dbfs: f32, state: State<TestSignalState>) -> Result<(), String> {
+fn start_tunable_tone(
+    device: Option<String>,
+    hz: f64,
+    level_dbfs: f32,
+    noise: bool,
+    alternate: Option<f64>,
+    state: State<TestSignalState>,
+) -> Result<(), String> {
     let mut guard = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(existing) = guard.take() {
         existing.stop_detached(); // see stop_test_signal
     }
-    *guard = Some(cageq_monitor::TestSignal::start_tunable(device, hz, tunable_tone_gain(level_dbfs))?);
+    *guard = Some(cageq_monitor::TestSignal::start_tunable(device, hz, tunable_tone_gain(level_dbfs), tunable_tone_mode(noise, alternate))?);
     Ok(())
 }
 
@@ -1245,6 +1260,18 @@ fn set_tunable_tone_level(level_dbfs: f32, state: State<TestSignalState>) -> Res
     let guard = state.0.lock().map_err(|e| e.to_string())?;
     if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
         tone.set_gain(tunable_tone_gain(level_dbfs));
+    }
+    Ok(())
+}
+
+/// Switch the playing tunable tone's waveform and alternation (see `tunable_tone_mode`); the
+/// tone dips through a waveform change and finishes a burst before an alternation change. No-op
+/// unless the tunable tone is what's playing.
+#[tauri::command]
+fn set_tunable_tone_mode(noise: bool, alternate: Option<f64>, state: State<TestSignalState>) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
+        tone.set_mode(tunable_tone_mode(noise, alternate));
     }
     Ok(())
 }
@@ -1964,6 +1991,7 @@ pub fn run() {
             start_tunable_tone,
             retune_tunable_tone,
             set_tunable_tone_level,
+            set_tunable_tone_mode,
             stop_test_signal,
             open_output_settings,
             list_targets,
