@@ -8,7 +8,8 @@ import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector } from "./scopeTrigger";
 import { scopeReader } from "./streams";
 import type { ScopeReader } from "./scopeClock";
-import { accentRgb, createPhosphor, frameDoseMult, retuneForRelativeContrast, substepWeights, type TraceSegments } from "./phosphor";
+import { accentRgb, createPhosphor, frameDoseMult, heldDoseMult, retuneForRelativeContrast, spotSigma, substepWeights, type TraceSegments } from "./phosphor";
+import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT, beamScale, noteScopeTube } from "./appZoom";
@@ -44,7 +45,10 @@ type Params = {
   ease: number; // triggered: how fast the drawn trace eases to each new picture, ms (see SUBSTEP_HZ's doc) — 0 = off
   undistort: boolean;
   msPerDivIdx: number;
+  // Off: roll mode (rollScope.ts), with its own timebase and glow.
   trigger: boolean;
+  rollMsPerDivIdx: number;
+  rollGlow: number;
   triggerFilterHz: number;
   mode: "lr" | "mix";
 };
@@ -106,6 +110,7 @@ function boxBlur(src: Float32Array, dst: Float32Array, n: number, w: number): vo
 // trailTau/tail/glow: the Fast preset's values. The steady trigger leaves no smear for a trail to
 // hide, so an instant, unsmeared trace is the better first view; the former defaults live on as
 // the Smooth preset.
+const ROLL_GLOW_DEFAULT = 2.0;
 const DEFAULTS: Params = {
   trailTau: 0.01,
   tail: 9,
@@ -123,6 +128,11 @@ const DEFAULTS: Params = {
   undistort: true,
   msPerDivIdx: 4, // 5 ms/div × 10 = 50 ms
   trigger: true,
+  rollMsPerDivIdx: 2, // 200 ms/div × 10 = 2 s
+  // Roll's own Glow, far above the trace's: a column spreads one beam's energy over the whole height
+  // the signal covers, where the triggered trace concentrates it on a line that's also drawn over
+  // itself frame after frame (persistence, easing passes).
+  rollGlow: ROLL_GLOW_DEFAULT,
   triggerFilterHz: 120,
   mode: "mix",
 };
@@ -253,6 +263,9 @@ const PEAK_CONFIRM_MS = 1.0;
 // 440 Hz to 5 kHz; the per-window rule swung up to 0.86). 16 ms: the stream's own window, so K
 // still asks for what it was tuned to ask for.
 const PEAK_SPAN_MS = 16;
+// Roll's peak log (see `peakLogAt`): readings come once per stream window, ~100-240 a second, so
+// this covers ROLL_MAX_S with room to spare.
+const PEAK_LOG_CAP = 8192;
 // Peak-line opacity. These used to be drawn *into* the accumulating trail every frame with
 // source-over at 0.35, which doesn't stay at 0.35: re-blending over the faded previous frame
 // converges on L = 0.35·C + 0.65·(L·keep), i.e. ~0.65·C at the default trail (and brighter still at
@@ -310,6 +323,9 @@ const TRIGGER_REFILTER_MS = TRIGGER_SEARCH_MS + 100 + 100;
 // renders identically to before the original decoupling change — only the number's meaning moved,
 // twice now. (A third time with the GPU beam's linear light — see DEFAULTS and FALLBACK_GLOW_SCALE.)
 const TAU_REF = 0.1;
+// Roll mode's trail, s: next to none. The picture moves, and a display holding each frame already
+// smears motion as the eye follows it; a trail would add to that and lag (see rollScope.ts).
+const ROLL_TAU = 0.001;
 // The Canvas 2D fallback still strokes at alpha = glow, as before linear light: scaled back by the
 // factor glow's default moved by (0.2 -> 0.8), so it keeps the look it had.
 const FALLBACK_GLOW_SCALE = 0.2 / 0.8;
@@ -345,10 +361,10 @@ function kthLargest(mag: Float64Array, n: number, k: number): number {
 /**
  * Time-domain scope (v2, with triggering): the loopback's L/R
  * channels plotted against time, stacked in two lanes (L on top, R on bottom), each with its own
- * zero-centreline, phosphor-style persistence. `trigger` off (default) is free-running — a fixed
- * span (ms/div × DIVISIONS) of the most recent samples, redrawn each `scope` event; on non-periodic material
- * (most real mixes) consecutive windows won't retrace the same shape, so persistence reads as a
- * soft blur rather than a locked waveform. `trigger` on searches a zero-phase lowpass-filtered mono
+ * zero-centreline, phosphor-style persistence. `trigger` off is roll mode (rollScope.ts): a slow
+ * sweep, 0.5–10 s across, scrolling with the newest audio at the right edge, drawn as the beam's
+ * dwell per pixel column. (It replaced free-running — the newest ms/div × DIVISIONS redrawn each
+ * frame — which on real mixes only ever read as a soft, sliding blur.) `trigger` on searches a zero-phase lowpass-filtered mono
  * version of the signal (HF-reject trigger coupling — the display itself stays full-bandwidth) for
  * the most recent rising crossing of its own local mean (AC trigger coupling, so a near-DC offset
  * can't hold the waveform clear of the level; see scopeTrigger.ts) within `TRIGGER_SEARCH_MS`,
@@ -604,6 +620,19 @@ export function TimeScope({
     // The edge drawn last, and `totalWritten` when it was first drawn (see TRIGGER_HOLD_MS).
     let lastEdge = -1;
     let lastEdgeSince = 0;
+    // Roll mode's picture, and its history (kept in either mode, so switching to roll shows the
+    // last ten seconds at once). `rollRate`: the stream's rate as last seen, for the silence fill.
+    const roll = new RollScope();
+    let rollRate = 48000;
+    let rollZeros = new Float32Array(0);
+    // Roll's peak lines: every peak reading (the same confirmed K-th largest over PEAK_SPAN_MS the
+    // triggered mode's lines take, per lane), logged at its position in the roll's sample count, so
+    // the lines can show the highest one still on screen — they follow the picture, not a hold
+    // timer. A ring, newest at `peakLogEnd - 1`; cleared when the lanes change meaning (L/R vs mix).
+    const peakLogAt = new Float64Array(PEAK_LOG_CAP);
+    const peakLogDb = new Float64Array(PEAK_LOG_CAP * 2);
+    let peakLogEnd = 0;
+    let peakLogMode = "";
 
     const frameDue = frameGate(); // the optional frame-rate cap (frameLimit.ts)
     const render = (ts: number) => {
@@ -641,6 +670,15 @@ export function TimeScope({
 
       const take = readerRef.current?.take(now) ?? { slices: [], state: "idle" as const, rate: 48000 };
       if (take.state === "idle") heldAt = -Infinity; // gone quiet: no trace to hold
+      const rolling = !p.trigger;
+      if (!rolling) roll.suspend();
+      // Nothing playing (Windows sends a loopback nothing at all then): roll on through silence, as
+      // a roll scope's flat line does, rather than freezing the last picture.
+      if (rolling && take.state === "idle") {
+        const n = Math.round(dt * rollRate);
+        if (rollZeros.length < n) rollZeros = new Float32Array(n);
+        roll.push(rollZeros, rollZeros, n, rollRate);
+      }
       const fresh = take.slices;
       const isNew = fresh.length > 0;
       // Computed up front (before drawing) when new data arrives, so the peak-hold attack below and
@@ -711,6 +749,8 @@ export function TimeScope({
               ringTrig[idx] = detectorSample(trig, (ringL[idx] + ringR[idx]) / 2);
             }
           }
+          roll.push(outL, outR, n, rate);
+          rollRate = rate;
           for (let i = 0; i < n; i++) {
             const idx = phys(totalWritten);
             ringL[idx] = outL[i];
@@ -724,14 +764,30 @@ export function TimeScope({
           // The rectified signal's K-th largest sample (PEAK_CONFIRM_MS) over the last PEAK_SPAN_MS.
           const confirmSamples = Math.max(1, Math.round(rate * (PEAK_CONFIRM_MS / 1000)));
           const span = Math.min(totalWritten, RING_CAP, Math.max(1, Math.round(rate * (PEAK_SPAN_MS / 1000))));
-          if (magScratch.length < span) magScratch = new Float64Array(span);
-          for (let lane = 0; lane < lanes.length; lane++) {
-            for (let j = 0; j < span; j++) {
-              const idx = phys(totalWritten - span + j);
+          // Roll's log entry covers every new sample, should a window be longer than the span.
+          const logSpan = Math.min(totalWritten, RING_CAP, Math.max(span, n));
+          if (magScratch.length < logSpan) magScratch = new Float64Array(logSpan);
+          // Restart the log when the lanes change meaning, or the roll restarted (a rate change).
+          if (peakLogMode !== mode || (peakLogEnd > 0 && roll.total < peakLogAt[(peakLogEnd - 1) % PEAK_LOG_CAP])) {
+            peakLogMode = mode;
+            peakLogEnd = 0;
+          }
+          const magOf = (lane: number, from: number, len: number) => {
+            for (let j = 0; j < len; j++) {
+              const idx = phys(totalWritten - from + j);
               magScratch[j] = Math.abs(mode === "mix" ? (ringL[idx] + ringR[idx]) / 2 : lane === 0 ? ringL[idx] : ringR[idx]);
             }
+          };
+          for (let lane = 0; lane < lanes.length; lane++) {
+            magOf(lane, span, span);
             const blockPeak = kthLargest(magScratch, span, confirmSamples);
             const blockDb = 20 * Math.log10(Math.max(blockPeak, 1e-6));
+            let logDb = blockDb;
+            if (logSpan > span) {
+              magOf(lane, logSpan, logSpan);
+              logDb = 20 * Math.log10(Math.max(kthLargest(magScratch, logSpan, confirmSamples), 1e-6));
+            }
+            peakLogDb[(peakLogEnd % PEAK_LOG_CAP) * 2 + lane] = logDb;
             peakReading[lane] = blockDb;
             peakReadingAt[lane] = now;
             if (blockDb >= peakDb[lane]) {
@@ -739,6 +795,8 @@ export function TimeScope({
               peakHoldUntil[lane] = now + PEAK_HOLD_MS;
             }
           }
+          peakLogAt[peakLogEnd % PEAK_LOG_CAP] = roll.total;
+          peakLogEnd++;
         }
 
         // Pick the display window: free-run always anchors at the newest valid position; triggered
@@ -791,6 +849,19 @@ export function TimeScope({
       // accumulating them would stack them toward white. The layer sits *below* the trail (DOM
       // order — see the canvases below), preserving the original intent that the beam reads over
       // the reference line wherever they cross, rather than the line painting across the beam.
+      // Roll: each lane's line at the highest reading still on screen (see `peakLogAt`).
+      if (rolling) {
+        const msPerDiv = ROLL_MS_PER_DIV_STEPS[p.rollMsPerDivIdx] ?? ROLL_MS_PER_DIV_STEPS[0];
+        const from = roll.total - rollRate * ((msPerDiv * DIVISIONS) / 1000);
+        for (let lane = 0; lane < lanes.length; lane++) peakDb[lane] = DB_FLOOR;
+        if (peakLogMode === mode) {
+          for (let e = peakLogEnd - 1; e >= Math.max(0, peakLogEnd - PEAK_LOG_CAP); e--) {
+            const i = e % PEAK_LOG_CAP;
+            if (peakLogAt[i] < from) break;
+            for (let lane = 0; lane < lanes.length; lane++) peakDb[lane] = Math.max(peakDb[lane], peakLogDb[i * 2 + lane]);
+          }
+        }
+      }
       peakCtx.clearRect(0, 0, W, H);
       peakCtx.strokeStyle = `rgba(230,162,60,${PEAK_LINE_ALPHA})`; // #e6a23c — same amber as .vbar-peak
       peakCtx.lineWidth = Math.max(1, H / REF_SIZE);
@@ -812,7 +883,33 @@ export function TimeScope({
       // per-event samples: the window is a fixed ms/div × DIVISIONS span, decoupled from the
       // backend's emission size, and (when triggered) anchored at the found edge rather than
       // "whatever just arrived".
-      if (isNew && dispL && dispR && dispN >= 2) {
+      if (rolling) {
+        // Roll: the dwell columns (rollScope.ts), drawn every frame, the head at the newest audio.
+        // While the stream is late (`starved`) the head waits for it: the picture pauses rather
+        // than showing a gap.
+        const sigma = spotSigma(Math.max(0.6, p.beam * (H / REF_SIZE) * beamScale(fillRef.current, tubeRef.current)));
+        const msPerDiv = ROLL_MS_PER_DIV_STEPS[p.rollMsPerDivIdx] ?? ROLL_MS_PER_DIV_STEPS[0];
+        roll.setGeometry({
+          W,
+          H,
+          spc: (rollRate * ((msPerDiv * DIVISIONS) / 1000)) / W,
+          lanes: lanes.map(({ cy, amp }) => ({ cy, amp })),
+          mix: mode === "mix",
+          sigma,
+        });
+        roll.flushHead();
+        phos.addColumns?.({
+          data: roll.data,
+          ringCols: roll.ringCols,
+          height: H,
+          dirty: roll.takeDirty(),
+          head: roll.head(),
+          valid: roll.valid(),
+          sigma,
+          gain: p.rollGlow,
+          rgb: [ar, ag, ab],
+        });
+      } else if (isNew && dispL && dispR && dispN >= 2) {
         // Triggered: ease toward this picture (the Ease setting) in `passes` steps, each drawn.
         // Free-run, or Ease 0: the picture itself, once. The 8-bit fallback eases, in one pass.
         const easing = p.trigger && p.ease > 0;
@@ -996,7 +1093,8 @@ export function TimeScope({
 
       // 4) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
-      phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
+      if (rolling) phos.commit(dt, ROLL_TAU, 1, heldDoseMult(dt, ROLL_TAU, TAU_REF), p.bloom, p.haze);
+      else phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
 
       raf = requestAnimationFrame(render);
     };
@@ -1033,7 +1131,7 @@ export function TimeScope({
       setPopSpeedDimStored(POPOUT_SPEED_DIM_DEFAULT);
     }
   };
-  type NumKey = "trailTau" | "tail" | "glow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "bwLimit" | "speedDim" | "triggerFilterHz" | "ease";
+  type NumKey = "trailTau" | "tail" | "glow" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "bwLimit" | "speedDim" | "triggerFilterHz" | "ease";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.01, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
@@ -1050,7 +1148,17 @@ export function TimeScope({
     { key: "triggerFilterHz", label: t("scope.trigFilter"), hint: t("scope.trigFilterHint"), min: 20, max: 1000, step: 10 },
     { key: "ease", label: t("scope.ease"), hint: t("scope.easeHint"), min: 0, max: 60, step: 1 },
   ];
-  const msPerDiv = MS_PER_DIV_STEPS[params.msPerDivIdx] ?? MS_PER_DIV_STEPS[0];
+  const rolling = !params.trigger;
+  const msPerDiv = rolling
+    ? (ROLL_MS_PER_DIV_STEPS[params.rollMsPerDivIdx] ?? ROLL_MS_PER_DIV_STEPS[0])
+    : (MS_PER_DIV_STEPS[params.msPerDivIdx] ?? MS_PER_DIV_STEPS[0]);
+  // What roll mode doesn't use: the trail and its presets (a moving picture, no persistence), the
+  // trigger's, and the trace's own shaping (bandwidth limit, speed dimming — see rollScope.ts).
+  const ROLL_UNUSED: NumKey[] = ["trailTau", "tail", "bwLimit", "speedDim", "triggerFilterHz", "ease"];
+  // Glow is roll's own there (see DEFAULTS.rollGlow), on a range to match.
+  const controls = rolling
+    ? CONTROLS.filter((c) => !ROLL_UNUSED.includes(c.key)).map((c) => (c.key === "glow" ? { ...c, key: "rollGlow" as const, max: 40, step: 0.1 } : c))
+    : CONTROLS;
 
   return (
     <div className={`timescope-wrap${fill ? " fill" : ""}`} ref={wrapRef}>
@@ -1101,11 +1209,11 @@ export function TimeScope({
           <button
             type="button"
             className={`vs-tool vs-tool-text${params.trigger ? " on" : ""}`}
-            title={params.trigger ? t("scope.toFreeTitle") : t("scope.toTrigTitle")}
+            title={params.trigger ? t("scope.toRollTitle") : t("scope.toTrigTitle")}
             aria-pressed={params.trigger}
             onClick={() => set("trigger", !params.trigger)}
           >
-            {params.trigger ? t("scope.modeTrig") : t("scope.modeFree")}
+            {params.trigger ? t("scope.modeTrig") : t("scope.modeRoll")}
           </button>
           <button
             type="button"
@@ -1138,19 +1246,27 @@ export function TimeScope({
                 ×
               </button>
             </div>
-            <label className="vs-tune-row" title={t("scope.msPerDivHint", { total: (msPerDiv * DIVISIONS).toFixed(1) })}>
+            <label
+              className="vs-tune-row"
+              title={
+                rolling
+                  ? t("scope.rollPerDivHint", { total: (msPerDiv * DIVISIONS) / 1000 })
+                  : t("scope.msPerDivHint", { total: (msPerDiv * DIVISIONS).toFixed(1) })
+              }
+            >
               <span className="vs-tune-label">{t("scope.msPerDiv")}</span>
               <input
                 name="ms-per-div"
                 type="range"
                 min={0}
-                max={MS_PER_DIV_STEPS.length - 1}
+                max={(rolling ? ROLL_MS_PER_DIV_STEPS : MS_PER_DIV_STEPS).length - 1}
                 step={1}
-                value={params.msPerDivIdx}
-                onChange={(e) => set("msPerDivIdx", Number(e.currentTarget.value))}
+                value={rolling ? params.rollMsPerDivIdx : params.msPerDivIdx}
+                onChange={(e) => set(rolling ? "rollMsPerDivIdx" : "msPerDivIdx", Number(e.currentTarget.value))}
               />
               <b>{msPerDiv < 1 ? msPerDiv.toFixed(1) : msPerDiv}</b>
             </label>
+            {!rolling && (
             <div className="vs-tune-row vs-tune-check" title={t("scope.presetHintTime")}>
               <span className="vs-tune-label">{t("scope.preset")}</span>
               <div className="pl-toggle vs-tune-seg">
@@ -1175,7 +1291,8 @@ export function TimeScope({
                 )}
               </div>
             </div>
-            {CONTROLS.map((cc) => (
+            )}
+            {controls.map((cc) => (
               <label key={cc.key} className="vs-tune-row" title={cc.hint}>
                 <span className="vs-tune-label">{cc.label}</span>
                 <input

@@ -208,6 +208,28 @@ export type TraceSegments = {
   reuse?: boolean;
 };
 
+/** A scrolling picture held as pixel columns — see `Phosphor.addColumns` (TimeScope's roll mode,
+ *  rollScope.ts). */
+export type TraceColumns = {
+  /** `ringCols` columns of `height` values each, column-major: column slot s's rows at
+   *  [s·height, (s+1)·height), row 0 at the top. Each value is that pixel's deposit, as an alpha. */
+  data: Float32Array;
+  ringCols: number;
+  height: number;
+  /** The slots changed since the last call, or `null` when all of them may have. */
+  dirty: number[] | null;
+  /** Where the right edge falls, in columns (fractional), within [0, ringCols): the slot whose
+   *  column is the newest is floor(head). */
+  head: number;
+  /** How many columns back from `head` hold data; older slots read as empty. */
+  valid: number;
+  /** The beam spot's horizontal spread, sigma in columns (px). */
+  sigma: number;
+  /** Multiplies every value (TimeScope's Glow). */
+  gain: number;
+  rgb: readonly [number, number, number];
+};
+
 /** Shared surface of both backends — see the module comment for why the fallback exists. */
 export type Phosphor = {
   /** Clear and return the 2D context for this frame's trace. Sized to the target canvas. */
@@ -246,6 +268,15 @@ export type Phosphor = {
    * spot swept along it, which sums exactly at a bend too. Present when `strokeTrace` is.
    */
   addSegments?(segs: TraceSegments): void;
+  /**
+   * Add a scrolling picture held as pixel columns into this frame's trace (TimeScope's roll mode):
+   * the columns stay on the GPU, so a frame uploads only the ones that changed, and the sub-pixel
+   * part of the scroll is drawn here — each pixel gathers the columns around its own position,
+   * weighted by the spot's horizontal Gaussian, so the picture moves smoothly rather than a whole
+   * pixel at a time. Added into the trace as `addSegments` adds. Needs float textures; absent
+   * otherwise, or wherever `addSegments` is.
+   */
+  addColumns?(cols: TraceColumns): void;
   /**
    * Decay the history (time constant `tau` seconds over `dt`), add this frame's trace, present.
    * `tail` multiplies `tau` for *faint* content only (1 = a plain single exponential), giving the
@@ -312,6 +343,32 @@ export type Phosphor = {
 
 const VS_QUAD = `attribute vec2 aPos; varying vec2 vUv;
 void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+// `addColumns`: the columns texture holds one column per texture row (x = pixel row, y = ring slot).
+// A pixel at x px from the left sits `width − x` columns behind the head, fractionally; it gathers
+// the columns within the spot's reach, each weighted by the Gaussian of its centre's distance —
+// the spot spread across columns, and the sub-pixel scroll, in one. Columns newer than the head's or
+// older than `uValid` are empty.
+const FS_COLS = `precision highp float;
+uniform sampler2D uCols; uniform vec2 uSize; uniform float uRing, uHead, uValid, uSigma, uGain; uniform vec3 uRgb;
+void main(){
+  float cf = uHead - (uSize.x - gl_FragCoord.x);
+  float base = floor(cf);
+  float t = ((uSize.y - gl_FragCoord.y)) / uSize.y;
+  float newest = floor(uHead);
+  float sum = 0.0;
+  float wsum = 0.0;
+  for (int k = -3; k <= 3; k++) {
+    float c = base + float(k);
+    float d = c + 0.5 - cf;
+    float w = exp(-0.5 * d * d / (uSigma * uSigma));
+    wsum += w;
+    if (c > newest || uHead - c > uValid) continue;
+    float slot = mod(c, uRing);
+    sum += w * texture2D(uCols, vec2(t, (slot + 0.5) / uRing)).r;
+  }
+  gl_FragColor = vec4(uRgb, uGain * sum / wsum);
+}`;
 
 // sRGB's transfer curve (the exact piecewise one), both ways: an encoded value, what a canvas and
 // the display carry, to the light it stands for, and back. See PhosphorOptions' `linearLight`.
@@ -652,6 +709,9 @@ const BLOOM_THRESHOLD = 0.2;
  *  variance, as before), 3% at 0.66, 2% at 0.86; linear light alone stayed within 3% throughout. A
  *  thinner beam now draws as the finest spot the display can show, with its energy unchanged. */
 const DISPLAY_SIGMA = 0.8;
+/** The round beam spot's sigma for a beam `width` px across, as `addSegments` draws it (FS_SEG):
+ *  the beam's own Gaussian and the display's, combined. */
+export const spotSigma = (width: number) => Math.sqrt((width * width) / (2 * Math.PI) + DISPLAY_SIGMA * DISPLAY_SIGMA);
 
 // Every reduction in the bloom chain is an exact box average of the source texels the target texel
 // covers, computed from `gl_FragCoord` rather than left to the sampler: `uFactor` (1 or 2 per axis)
@@ -1503,6 +1563,73 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
       }
     : undefined;
 
+  // `addColumns`: its program, and the columns texture (allocated to the caller's ring on first use).
+  const colsProg = gpuTrace && gl.getExtension("OES_texture_float") ? link(gl, FS_COLS) : null;
+  const colsU = colsProg && {
+    cols: gl.getUniformLocation(colsProg, "uCols"),
+    size: gl.getUniformLocation(colsProg, "uSize"),
+    ring: gl.getUniformLocation(colsProg, "uRing"),
+    head: gl.getUniformLocation(colsProg, "uHead"),
+    valid: gl.getUniformLocation(colsProg, "uValid"),
+    sigma: gl.getUniformLocation(colsProg, "uSigma"),
+    gain: gl.getUniformLocation(colsProg, "uGain"),
+    rgb: gl.getUniformLocation(colsProg, "uRgb"),
+  };
+  let colsTex: WebGLTexture | null = null;
+  let colsTexW = 0;
+  let colsTexH = 0;
+  const addColumns =
+    colsProg && colsU
+      ? (c: TraceColumns) => {
+          if (c.ringCols < 1 || c.height < 1) return;
+          if (!bindTrace(trace !== "gpu")) return;
+          trace = "gpu";
+          noteColour(c.rgb);
+          // Uploads here are raw floats in the caller's own order, not a canvas: no flip.
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.activeTexture(gl.TEXTURE0);
+          if (!colsTex || colsTexW !== c.height || colsTexH !== c.ringCols) {
+            if (colsTex) gl.deleteTexture(colsTex);
+            colsTex = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, colsTex);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, c.height, c.ringCols, 0, gl.LUMINANCE, gl.FLOAT, c.data.subarray(0, c.height * c.ringCols));
+            colsTexW = c.height;
+            colsTexH = c.ringCols;
+          } else {
+            gl.bindTexture(gl.TEXTURE_2D, colsTex);
+            if (c.dirty === null) {
+              gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, c.height, c.ringCols, gl.LUMINANCE, gl.FLOAT, c.data.subarray(0, c.height * c.ringCols));
+            } else {
+              for (const slot of c.dirty) {
+                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, slot, c.height, 1, gl.LUMINANCE, gl.FLOAT, c.data.subarray(slot * c.height, (slot + 1) * c.height));
+              }
+            }
+          }
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.useProgram(colsProg);
+          gl.uniform1i(colsU.cols, 0);
+          gl.uniform2f(colsU.size, target.width, target.height);
+          gl.uniform1f(colsU.ring, c.ringCols);
+          gl.uniform1f(colsU.head, c.head);
+          gl.uniform1f(colsU.valid, c.valid);
+          gl.uniform1f(colsU.sigma, Math.max(0.3, c.sigma));
+          gl.uniform1f(colsU.gain, c.gain);
+          gl.uniform3f(colsU.rgb, c.rgb[0] / 255, c.rgb[1] / 255, c.rgb[2] / 255);
+          gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+          gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+          // Added into the trace as `addSegments` adds: alpha sums, the colour is written.
+          gl.enable(gl.BLEND);
+          gl.blendFuncSeparate(gl.ONE, gl.ZERO, gl.ONE, gl.ONE);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          gl.disable(gl.BLEND);
+          gl.blendFunc(gl.ONE, gl.ZERO);
+        }
+      : undefined;
+
   // The trace texture is free again once `commit()` has consumed it, so the overlay borrows it:
   // the stroke's coverage first (one per pixel), then that, composited over the presented frame.
   // Whatever the next frame draws starts it afresh (`begin()`, the first GPU call, or `commit()`).
@@ -1536,6 +1663,7 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
     fillTrace,
     overlayStroke,
     addSegments,
+    addColumns,
     setTone(saturation, contrast, headroom = 1, bloomWhite = 0) {
       if (tone[0] === saturation && tone[1] === contrast && tone[2] === headroom && tone[3] === bloomWhite) return;
       tone = [saturation, contrast, headroom, bloomWhite];
@@ -1749,6 +1877,8 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
       if (fillProg) gl.deleteProgram(fillProg);
       if (overProg) gl.deleteProgram(overProg);
       if (segProg) gl.deleteProgram(segProg);
+      if (colsProg) gl.deleteProgram(colsProg);
+      if (colsTex) gl.deleteTexture(colsTex);
       for (const pp of ping) {
         gl.deleteTexture(pp.tex);
         gl.deleteFramebuffer(pp.fbo);
@@ -1945,6 +2075,7 @@ function restorable(target: HTMLCanvasElement, linear: boolean, first: Phosphor)
   if (first.fillTrace) p.fillTrace = (fill) => impl.fillTrace?.(fill);
   if (first.overlayStroke) p.overlayStroke = (stroke) => impl.overlayStroke?.(stroke);
   if (first.addSegments) p.addSegments = (segs) => impl.addSegments?.(segs);
+  if (first.addColumns) p.addColumns = (cols) => impl.addColumns?.(cols);
   if (first.setTone) p.setTone = (saturation, contrast, headroom, bloomWhite) => impl.setTone?.(saturation, contrast, headroom, bloomWhite);
   return p;
 }
@@ -1999,6 +2130,16 @@ export function substepWeights(n: number, h: number, tau: number, out: Float64Ar
 
 export function windowDoseMult(dt: number, trailTau: number, tauRef: number): number {
   return dt > 0 ? (DOSE_REF_DT / dt) * GLOW_REF_WINDOW_S * GLOW_REF_HZ * (tauRef / trailTau) : 0;
+}
+
+/**
+ * `commit`'s `doseMult` for a picture drawn whole every frame at a trail `tau` far under a frame
+ * (TimeScope's roll mode: a moving picture, which a trail would only smear): the light a trace
+ * redrawn every frame settles at under {@link frameDoseMult} at trail `tauRef`, exactly. That one
+ * takes the steady state's 1/(1 − keep) as tau/dt, which holds only for a trail of many frames.
+ */
+export function heldDoseMult(dt: number, tau: number, tauRef: number): number {
+  return dt > 0 ? (GLOW_REF_HZ * tauRef * (1 - Math.exp(-dt / tau)) * DOSE_REF_DT) / dt : 0;
 }
 
 /**
