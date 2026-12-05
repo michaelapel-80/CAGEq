@@ -1100,7 +1100,7 @@ export function TimeScope({
 
       // 4) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
-      if (rolling) phos.commit(dt, ROLL_TAU, 1, heldDoseMult(dt, ROLL_TAU, TAU_REF), p.bloom, p.haze);
+      if (rolling) phos.commit(dt, ROLL_TAU, 1, heldDoseMult(ROLL_TAU, TAU_REF), p.bloom, p.haze);
       else phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
 
       raf = requestAnimationFrame(render);

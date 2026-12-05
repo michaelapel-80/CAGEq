@@ -2135,11 +2135,19 @@ export function windowDoseMult(dt: number, trailTau: number, tauRef: number): nu
 /**
  * `commit`'s `doseMult` for a picture drawn whole every frame at a trail `tau` far under a frame
  * (TimeScope's roll mode: a moving picture, which a trail would only smear): the light a trace
- * redrawn every frame settles at under {@link frameDoseMult} at trail `tauRef`, exactly. That one
- * takes the steady state's 1/(1 − keep) as tau/dt, which holds only for a trail of many frames.
+ * redrawn every frame shows under {@link frameDoseMult} at trail `tauRef`, at every frame rate.
+ *
+ * Constant, though a frame's dose scales with its `dt`: with the trail this short, a frame's light
+ * is its own dose alone, and the present shows the mean of it over the frame (GLSL_FRAME_MEAN),
+ * which with the trail gone long before the frame ends is that dose over `dt` — the two cancel.
+ * Scaled by `1/dt` here as well (as this once was, from the steady state alone), the picture was
+ * 4x dimmer at 60 fps than at 240, and flickered 2:1 when frames alternated between one and two
+ * refreshes. Simulated: flat from 60 to 240 Hz, ≤1.5% ripple on alternating frame times (the
+ * previous frame's light not quite gone at 240 Hz). Equal to the old value at DOSE_REF_DT, so a
+ * Glow tuned on a 240 Hz display reads the same.
  */
-export function heldDoseMult(dt: number, tau: number, tauRef: number): number {
-  return dt > 0 ? (GLOW_REF_HZ * tauRef * (1 - Math.exp(-dt / tau)) * DOSE_REF_DT) / dt : 0;
+export function heldDoseMult(tau: number, tauRef: number): number {
+  return GLOW_REF_HZ * tauRef * (1 - Math.exp(-DOSE_REF_DT / tau));
 }
 
 /**
