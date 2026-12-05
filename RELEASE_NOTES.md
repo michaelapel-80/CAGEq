@@ -1,4 +1,11 @@
-A tunable test tone for finding peaks and dips by ear, a true constant-slope tilt, and a rolling
+A fix for the new rolling oscilloscope: its brightness now stays the same at any frame rate.
+Everything from 0.22.0 is below.
+
+- **Fixed:** the oscilloscope's Roll mode was dimmer the lower the frame rate (a quarter as bright
+  at 60 fps as at 240), and flickered when the frame rate didn't divide the display's refresh
+  rate evenly. It now looks the same at every frame rate.
+
+**0.22.0:** A tunable test tone for finding peaks and dips by ear, a true constant-slope tilt, and a rolling
 oscilloscope for longer stretches of audio.
 
 - **New:** a tunable test tone. Switch it on with the Tone button next to the Correction title and
