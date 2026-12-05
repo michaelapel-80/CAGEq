@@ -118,7 +118,7 @@ const DEFAULTS: Params = {
   beam: 0.6,
   bloom: 0.35,
   haze: 0.1,
-  saturation: 4.0,
+  saturation: 6.0,
   contrast: 1.4,
   headroom: 8.0,
   bloomWhite: 0.25,
