@@ -563,9 +563,6 @@
     "sine": "Sinus",
     "sineTitle": "Ein reiner Sinus: die schärfste Sonde für eine schmale Resonanz, aber sein Pegel ändert sich mit dem Sitz des Kopfhörers",
     "noise": "Rauschband",
-    "noiseTitle": "Ein Terzband Rauschen bei gleicher Lautheit: stabiler von Sitz zu Sitz und näher am Klang von Musik",
-    "alternate": "Abwechseln",
-    "alternateTitle": "Die Sonde mit ihren Nachbarn abwechseln: Sonde, darunter, Sonde, darüber. Lauter als beide: eine Spitze bei der Sonde; leiser: eine Senke",
-    "spreadAria": "Abstand zu den Nachbarn, in Oktaven"
+    "noiseTitle": "Ein halbtonbreites Rauschband bei gleicher Lautheit: stabiler von Sitz zu Sitz als ein Sinus"
   }
 }

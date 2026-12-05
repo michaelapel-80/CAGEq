@@ -10,26 +10,10 @@ import {
   TONE_LEVEL_MAX,
   TONE_LEVEL_MIN,
   TONE_NOISE_BAND,
-  TONE_SPREAD_MAX,
-  TONE_SPREAD_MIN,
   useTone,
 } from "./toneStore";
 
 const fmtHz = (v: number) => (v >= 1000 ? `${+(v / 1000).toFixed(2)}k` : `${Math.round(v)}`);
-
-/** The spread in octaves, as the familiar fraction where it is one (⅓, ½, ...). */
-const FRACTIONS: [number, string][] = [
-  [1 / 12, "1/12"],
-  [1 / 8, "1/8"],
-  [1 / 6, "1/6"],
-  [1 / 4, "1/4"],
-  [1 / 3, "1/3"],
-  [1 / 2, "1/2"],
-  [2 / 3, "2/3"],
-  [3 / 4, "3/4"],
-  [1, "1"],
-];
-const fmtOct = (v: number) => FRACTIONS.find(([f]) => Math.abs(v / f - 1) < 0.015)?.[1] ?? v.toFixed(2);
 
 /** A small pictogram in the strip glyphs' style (20×14, stroked). */
 function Glyph({ d }: { d: string }) {
@@ -41,8 +25,6 @@ function Glyph({ d }: { d: string }) {
 }
 const GLYPH_SINE = "M2,7 C4.5,0.5 7.5,0.5 10,7 S15.5,13.5 18,7";
 const GLYPH_NOISE = "M2,8 L3.8,4 L5.3,10 L6.8,3 L8.3,11.5 L9.8,5 L11.3,9 L12.8,2.5 L14.3,12 L15.8,6 L18,8";
-/** Three bars, the middle one tallest: the probe and a neighbour either side. */
-const GLYPH_ALTERNATE = "M4,12 V6.5 M10,12 V2 M16,12 V6.5";
 
 /** Arrow-key steps on the grip, in octaves: plain, with Shift (coarse), with Ctrl (fine). */
 const STEP_OCT = 1 / 24;
@@ -98,7 +80,7 @@ export function ToneProbe({
   onDetach: () => void;
 }) {
   const { t } = useTranslation();
-  const { on, hz, levelDb, noise, alternate, spread } = useTone();
+  const { on, hz, levelDb, noise } = useTone();
   const boxRef = useRef<HTMLDivElement>(null);
   const gripRef = useRef<HTMLDivElement>(null);
   // While dragging: the pointer's offset from the line at the press, as a fraction of the width, so
@@ -121,9 +103,8 @@ export function ToneProbe({
     return (clientX - r.left) / r.width;
   };
 
-  // The noise band's extent, and the neighbours' lines while alternating.
+  // The noise band's extent, shaded around the line.
   const band = noise ? [hzToFrac(hz * 2 ** (-TONE_NOISE_BAND / 2)), hzToFrac(hz * 2 ** (TONE_NOISE_BAND / 2))] : null;
-  const refs = alternate ? [hz * 2 ** -spread, hz * 2 ** spread].filter((f) => f >= TONE_HZ_MIN && f <= TONE_HZ_MAX) : [];
 
   return (
     <div className="tp" ref={boxRef}>
@@ -136,9 +117,6 @@ export function ToneProbe({
           }}
         />
       )}
-      {refs.map((f, i) => (
-        <div key={i} className="tp-line tp-ref" style={{ left: `${hzToFrac(f) * 100}%` }} />
-      ))}
       <div className="tp-line" style={{ left: `${x * 100}%` }} />
       <div
         ref={gripRef}
@@ -185,108 +163,78 @@ export function ToneProbe({
         }}
       />
       <div className={`tp-pill${x > 0.6 ? " tp-pill-left" : ""}`} style={{ left: `${x * 100}%` }}>
-        <div className="tp-row">
-          <ScrubNumber
-            className="tp-num tp-hz"
-            value={hz}
-            min={TONE_HZ_MIN}
-            max={TONE_HZ_MAX}
-            mode="mult"
-            arrowStep={1.02}
-            decimals={0}
-            format={fmtHz}
-            suffix=" Hz"
-            name="tone-hz"
-            ariaLabel={t("tone.hzAria")}
-            onInput={(v) => {
-              onDetach();
-              tone.retune(v);
-            }}
-            onCommit={(v) => tone.retune(v)}
-          />
-          <ScrubNumber
-            className="tp-num tp-level"
-            value={levelDb}
-            min={TONE_LEVEL_MIN}
-            max={TONE_LEVEL_MAX}
-            mode="add"
-            arrowStep={1}
-            decimals={0}
-            suffix=" dBFS"
-            name="tone-level"
-            ariaLabel={t("tone.levelAria")}
-            onInput={(v) => tone.setLevel(v)}
-            onCommit={(v) => tone.setLevel(v)}
-          />
+        <ScrubNumber
+          className="tp-num tp-hz"
+          value={hz}
+          min={TONE_HZ_MIN}
+          max={TONE_HZ_MAX}
+          mode="mult"
+          arrowStep={1.02}
+          decimals={0}
+          format={fmtHz}
+          suffix=" Hz"
+          name="tone-hz"
+          ariaLabel={t("tone.hzAria")}
+          onInput={(v) => {
+            onDetach();
+            tone.retune(v);
+          }}
+          onCommit={(v) => tone.retune(v)}
+        />
+        <ScrubNumber
+          className="tp-num tp-level"
+          value={levelDb}
+          min={TONE_LEVEL_MIN}
+          max={TONE_LEVEL_MAX}
+          mode="add"
+          arrowStep={1}
+          decimals={0}
+          suffix=" dBFS"
+          name="tone-level"
+          ariaLabel={t("tone.levelAria")}
+          onInput={(v) => tone.setLevel(v)}
+          onCommit={(v) => tone.setLevel(v)}
+        />
+        <div className="tp-seg" role="group" aria-label={t("tone.waveAria")}>
           <button
             type="button"
-            disabled={insertDisabled}
-            aria-label={t("tone.addPeak")}
-            title={insertDisabled ? insertDisabledTitle : t("tone.addPeakTitle")}
-            onClick={() => onInsert(1)}
+            className={noise ? "" : "on"}
+            aria-pressed={!noise}
+            aria-label={t("tone.sine")}
+            title={t("tone.sineTitle")}
+            onClick={() => tone.setNoise(false)}
           >
-            <BumpGlyph sign={1} />
+            <Glyph d={GLYPH_SINE} />
           </button>
           <button
             type="button"
-            disabled={insertDisabled}
-            aria-label={t("tone.addNotch")}
-            title={insertDisabled ? insertDisabledTitle : t("tone.addNotchTitle")}
-            onClick={() => onInsert(-1)}
+            className={noise ? "on" : ""}
+            aria-pressed={noise}
+            aria-label={t("tone.noise")}
+            title={t("tone.noiseTitle")}
+            onClick={() => tone.setNoise(true)}
           >
-            <BumpGlyph sign={-1} />
+            <Glyph d={GLYPH_NOISE} />
           </button>
         </div>
-        <div className="tp-row">
-          <div className="tp-seg" role="group" aria-label={t("tone.waveAria")}>
-            <button
-              type="button"
-              className={noise ? "" : "on"}
-              aria-pressed={!noise}
-              aria-label={t("tone.sine")}
-              title={t("tone.sineTitle")}
-              onClick={() => tone.setMode({ noise: false })}
-            >
-              <Glyph d={GLYPH_SINE} />
-            </button>
-            <button
-              type="button"
-              className={noise ? "on" : ""}
-              aria-pressed={noise}
-              aria-label={t("tone.noise")}
-              title={t("tone.noiseTitle")}
-              onClick={() => tone.setMode({ noise: true })}
-            >
-              <Glyph d={GLYPH_NOISE} />
-            </button>
-          </div>
-          <button
-            type="button"
-            className={alternate ? "on" : ""}
-            aria-pressed={alternate}
-            aria-label={t("tone.alternate")}
-            title={t("tone.alternateTitle")}
-            onClick={() => tone.setMode({ alternate: !alternate })}
-          >
-            <Glyph d={GLYPH_ALTERNATE} />
-          </button>
-          <ScrubNumber
-            className="tp-num tp-spread"
-            value={spread}
-            min={TONE_SPREAD_MIN}
-            max={TONE_SPREAD_MAX}
-            mode="mult"
-            arrowStep={1.1}
-            decimals={2}
-            format={fmtOct}
-            suffix=" oct"
-            name="tone-spread"
-            ariaLabel={t("tone.spreadAria")}
-            disabled={!alternate}
-            onInput={(v) => tone.setMode({ spread: v })}
-            onCommit={(v) => tone.setMode({ spread: v })}
-          />
-        </div>
+        <button
+          type="button"
+          disabled={insertDisabled}
+          aria-label={t("tone.addPeak")}
+          title={insertDisabled ? insertDisabledTitle : t("tone.addPeakTitle")}
+          onClick={() => onInsert(1)}
+        >
+          <BumpGlyph sign={1} />
+        </button>
+        <button
+          type="button"
+          disabled={insertDisabled}
+          aria-label={t("tone.addNotch")}
+          title={insertDisabled ? insertDisabledTitle : t("tone.addNotchTitle")}
+          onClick={() => onInsert(-1)}
+        >
+          <BumpGlyph sign={-1} />
+        </button>
       </div>
     </div>
   );

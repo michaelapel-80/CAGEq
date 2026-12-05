@@ -563,9 +563,6 @@
     "sine": "Sine",
     "sineTitle": "A pure sine: the sharpest probe for a narrow resonance, but its level moves with how the headphones sit",
     "noise": "Noise band",
-    "noiseTitle": "A third-octave band of noise at the same loudness: steadier from fit to fit, and closer to how music sounds",
-    "alternate": "Alternate",
-    "alternateTitle": "Alternate the probe with its neighbours: probe, below, probe, above. Louder than both: a peak at the probe; quieter: a notch",
-    "spreadAria": "Distance to the neighbours, in octaves"
+    "noiseTitle": "A band of noise a semitone wide at the same loudness: steadier from fit to fit than a sine"
   }
 }

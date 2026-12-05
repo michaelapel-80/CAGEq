@@ -3307,7 +3307,13 @@ function App() {
           {!loading && (
             <div className="panel">
               <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline", marginBottom: "0.35rem" }}>
-                <h2 style={{ margin: 0 }}>{tr("correction.title")}</h2>
+                {/* The Tone toggle beside the title, well away from the view tabs at the other end of
+                    the row: beside them it was easy to hit by accident, and starting a tone by
+                    accident is loud. */}
+                <div className="row" style={{ gap: "0.75em", alignItems: "center", flexWrap: "nowrap" }}>
+                  <h2 style={{ margin: 0 }}>{tr("correction.title")}</h2>
+                  {result && <ToneToggle device={deviceId || null} />}
+                </div>
                 {/* Selectable on Dry too — every view has something honest to show with no filters
                     applied: Eq's curve is already just flat/absent there, Impulse now draws the
                     literal unmodified unit impulse (see the ImpulseChart call below), and Spectrum/
@@ -3316,9 +3322,7 @@ function App() {
                     capture itself). Kept mounted with space reserved even when there's no `result`
                     yet, purely so the header row's height doesn't jump once one arrives. */}
                 {result && (
-                  <div className="row" style={{ gap: "0.5em", marginLeft: "auto", flexWrap: "nowrap" }}>
-                  <ToneToggle device={deviceId || null} />
-                  <div className="chart-view" style={{ margin: 0 }} role="group" aria-label={tr("correction.domainAria")}>
+                  <div className="chart-view" style={{ margin: 0, marginLeft: "auto" }} role="group" aria-label={tr("correction.domainAria")}>
                     {(
                       [
                         ["eq", tr("correction.eq"), tr("correction.eqTitle")],
@@ -3338,7 +3342,6 @@ function App() {
                         {label}
                       </button>
                     ))}
-                  </div>
                   </div>
                 )}
               </div>

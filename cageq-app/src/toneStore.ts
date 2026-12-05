@@ -2,10 +2,8 @@ import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 /**
- * The tunable tone (`cageq_monitor::tunable` on the Rust side): a sine or a third-octave band of
- * noise the user scrubs across the spectrum, heard through the APO like any other audio, played
- * steadily or alternating with its neighbours (probe, below, probe, above) so a peak or a notch at
- * the probe can be heard as louder or quieter than what's either side of it.
+ * The tunable tone (`cageq_monitor::tunable` on the Rust side): a sine or a narrow band of noise
+ * the user scrubs across the spectrum, heard through the APO like any other audio.
  *
  * Its state lives here, outside React, because three far-apart places use it — the toggle in the
  * chart header, the probe line over the Eq/Spectrum views, and the band strips' T buttons — and
@@ -23,11 +21,8 @@ export type ToneState = {
   /** The frequency the tone was last sent to (Hz). Kept while off, so it resumes where it was. */
   hz: number;
   levelDb: number;
-  /** A third-octave band of noise rather than a sine. */
+  /** A narrow band of noise rather than a sine. */
   noise: boolean;
-  /** Alternate with neighbours `spread` octaves below and above. */
-  alternate: boolean;
-  spread: number;
 };
 
 /** Level range (dBFS). The ceiling matches the backend's own cap (`TUNABLE_TONE_MAX_DBFS`). */
@@ -36,31 +31,20 @@ export const TONE_LEVEL_MAX = -18;
 const TONE_LEVEL_DEFAULT = -30;
 export const TONE_HZ_MIN = 20;
 export const TONE_HZ_MAX = 20000;
-/** The neighbours' distance (octaves). Same range as the backend's own clamp. */
-export const TONE_SPREAD_MIN = 1 / 12;
-export const TONE_SPREAD_MAX = 1;
-const TONE_SPREAD_DEFAULT = 1 / 3;
 /** The noise band's width (octaves): `tunable::NOISE_BAND_OCTAVES`, for drawing it. */
-export const TONE_NOISE_BAND = 1 / 3;
+export const TONE_NOISE_BAND = 1 / 12;
 
 const LEVEL_KEY = "cageq.toneLevel";
 const MODE_KEY = "cageq.toneMode";
 
-type ToneMode = Pick<ToneState, "noise" | "alternate" | "spread">;
-
-function readMode(): ToneMode {
-  const mode: ToneMode = { noise: false, alternate: false, spread: TONE_SPREAD_DEFAULT };
+function readNoise(): boolean {
   try {
     const v = JSON.parse(localStorage.getItem(MODE_KEY) ?? "null");
-    if (v && typeof v === "object") {
-      if (typeof v.noise === "boolean") mode.noise = v.noise;
-      if (typeof v.alternate === "boolean") mode.alternate = v.alternate;
-      if (Number.isFinite(v.spread)) mode.spread = clampSpread(v.spread);
-    }
+    if (v && typeof v === "object" && typeof v.noise === "boolean") return v.noise;
   } catch {
-    /* storage unavailable or unreadable: the defaults */
+    /* storage unavailable or unreadable: the default */
   }
-  return mode;
+  return false;
 }
 
 function readLevel(): number {
@@ -75,9 +59,8 @@ function readLevel(): number {
 
 const clampLevel = (db: number) => Math.min(TONE_LEVEL_MAX, Math.max(TONE_LEVEL_MIN, db));
 const clampHz = (hz: number) => Math.min(TONE_HZ_MAX, Math.max(TONE_HZ_MIN, hz));
-const clampSpread = (oct: number) => Math.min(TONE_SPREAD_MAX, Math.max(TONE_SPREAD_MIN, oct));
 
-let state: ToneState = { on: false, hz: 1000, levelDb: readLevel(), ...readMode() };
+let state: ToneState = { on: false, hz: 1000, levelDb: readLevel(), noise: readNoise() };
 let device: string | null = null;
 const listeners = new Set<() => void>();
 
@@ -85,9 +68,6 @@ function set(patch: Partial<ToneState>) {
   state = { ...state, ...patch };
   listeners.forEach((l) => l());
 }
-
-/** The mode as the backend takes it: `alternate` is the spread, or null for steady. */
-const modeArgs = () => ({ noise: state.noise, alternate: state.alternate ? state.spread : null });
 
 export const tone = {
   get: (): ToneState => state,
@@ -101,7 +81,7 @@ export const tone = {
     device = dev;
     const f = clampHz(hz ?? state.hz);
     set({ on: true, hz: f });
-    invoke("start_tunable_tone", { device: dev, hz: f, levelDbfs: state.levelDb, ...modeArgs() }).catch((e) => {
+    invoke("start_tunable_tone", { device: dev, hz: f, levelDbfs: state.levelDb, noise: state.noise }).catch((e) => {
       console.error("[tone] start failed:", e);
       set({ on: false });
     });
@@ -147,21 +127,16 @@ export const tone = {
     if (state.on) invoke("set_tunable_tone_level", { levelDbfs: v }).catch(() => {});
   },
 
-  /** Switch waveform, alternation or spread (remembered across sessions). */
-  setMode(patch: Partial<ToneMode>) {
-    const next: ToneMode = {
-      noise: patch.noise ?? state.noise,
-      alternate: patch.alternate ?? state.alternate,
-      spread: clampSpread(patch.spread ?? state.spread),
-    };
-    if (next.noise === state.noise && next.alternate === state.alternate && next.spread === state.spread) return;
-    set(next);
+  /** Switch between sine and noise band (remembered across sessions). */
+  setNoise(noise: boolean) {
+    if (noise === state.noise) return;
+    set({ noise });
     try {
-      localStorage.setItem(MODE_KEY, JSON.stringify(next));
+      localStorage.setItem(MODE_KEY, JSON.stringify({ noise }));
     } catch {
       /* not remembered, still applied */
     }
-    if (state.on) invoke("set_tunable_tone_mode", modeArgs()).catch(() => {});
+    if (state.on) invoke("set_tunable_tone_wave", { noise }).catch(() => {});
   },
 };
 
