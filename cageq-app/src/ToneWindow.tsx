@@ -112,11 +112,14 @@ export function ToneWindow() {
   // The one test-signal slot is shared with the main window (its tunable tone and self-test):
   // when either takes it, this window's signal is gone, so it no longer shows as playing.
   useEffect(() => {
+    // Needs this window's own capability (src-tauri/capabilities/tone.json): without one `listen`
+    // is refused, while the app's commands still work — so play/stop never showed it.
     const un = listen<string | null>("test-signal-owner", (e) => {
       if (e.payload !== "generator") setPlaying(false);
     });
+    un.catch((e) => console.error("[tone window] can't follow the test-signal slot:", e));
     return () => {
-      void un.then((f) => f());
+      void un.then((f) => f()).catch(() => {});
     };
   }, []);
 
