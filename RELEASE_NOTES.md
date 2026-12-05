@@ -1,16 +1,20 @@
-A clearer oscilloscope on dense and bass-heavy content.
+A tunable test tone for finding peaks and dips by ear, a true constant-slope tilt, and a rolling
+oscilloscope for longer stretches of audio.
 
-- **Changed:** the triggered oscilloscope now eases its trace from one picture to the next instead
-  of jumping. Under deep bass or a reverb tail the picture can only change a couple of dozen times
-  a second, which used to look like dropped frames; it now moves smoothly, and dense content reads
-  much clearer. A new Ease setting controls it (0 turns it off).
-- **Changed:** shorter, crisper oscilloscope trail presets, and the beam's speed dimming is back to
-  a real beam's by default.
-- **Changed:** the oscilloscope's trigger filter defaults to 120 Hz again, which with the easing
-  above locks more smoothly on most music.
-- **Fixed:** the oscilloscope could freeze for a moment when its trigger lost the signal; it now
-  free-runs until the next trigger, as a scope's auto mode does. Changing the trigger filter no
-  longer briefly unsettles the lock.
-- **Fixed:** the level meter's top edge now shows on music instead of reading soft and low.
-- **Fixed:** the spectrum backdrop behind the EQ curves stayed blurry in a large or full-screen
-  window; it's drawn at the screen's resolution now.
+- **New:** a tunable test tone. Switch it on with the Tone button next to the Correction title and
+  sweep it across the spectrum with the grip on the frequency axis (or the arrow keys); you hear
+  it through your correction, so a peak or dip in your headphones stands out as the tone passes
+  it. It can be a sine or a narrow band of noise. Boost and cut buttons drop a narrow band right
+  where the tone is, and a band's T button puts the tone on that band and makes it follow the
+  band's frequency.
+- **New:** the oscilloscope's trigger-off mode is now Roll: the waveform scrolls from right to left
+  across 0.5 to 10 seconds, so you can watch the dynamics of a whole phrase instead of a few
+  milliseconds. It keeps the triggered trace's look, and its peak lines mark the highest peak
+  still on screen. Roll has its own Glow setting.
+- **Changed:** Tilt is now a true constant slope in dB per octave, straight from 20 Hz to 20 kHz
+  around its pivot, instead of a pair of shelves. Saved tilts are converted to the nearest slope.
+- **Changed:** the oscilloscope's default saturation is a little higher.
+- **Fixed:** the test-tone generator window and the new tone no longer silence each other's sound
+  while still showing it as playing, and the tone can't spoil a running self-test.
+- **Fixed:** turning a band into a Tilt, or switching a band back on, can no longer push the
+  correction past the 64-filter limit.
