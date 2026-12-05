@@ -660,9 +660,10 @@ export function TimeScope({
       }
       // Release: continuous decay once past the hold window, every frame regardless of whether new
       // data arrived this frame (so it doesn't step, it eases down smoothly between scope emits).
-      // Down to the latest reading, not past it (see PEAK_READING_STALE_MS).
+      // Down to the latest reading, not past it (see PEAK_READING_STALE_MS). Roll releases on its
+      // own, below.
       for (let lane = 0; lane < lanes.length; lane++) {
-        if (now >= peakHoldUntil[lane]) {
+        if (p.trigger && now >= peakHoldUntil[lane]) {
           const floor = now - peakReadingAt[lane] < PEAK_READING_STALE_MS ? peakReading[lane] : DB_FLOOR;
           peakDb[lane] = Math.max(peakDb[lane] - PEAK_RELEASE_DB_PER_SEC * dt, floor);
         }
@@ -850,17 +851,22 @@ export function TimeScope({
       // accumulating them would stack them toward white. The layer sits *below* the trail (DOM
       // order — see the canvases below), preserving the original intent that the beam reads over
       // the reference line wherever they cross, rather than the line painting across the beam.
-      // Roll: each lane's line at the highest reading still on screen (see `peakLogAt`).
+      // Roll: each lane's line at the highest reading still on screen (see `peakLogAt`) — up to it
+      // at once, but down to it (the peak scrolled off the left edge) at the triggered lines'
+      // release rate, rather than snapping.
       if (rolling) {
         const msPerDiv = ROLL_MS_PER_DIV_STEPS[p.rollMsPerDivIdx] ?? ROLL_MS_PER_DIV_STEPS[0];
         const from = roll.total - rollRate * ((msPerDiv * DIVISIONS) / 1000);
-        for (let lane = 0; lane < lanes.length; lane++) peakDb[lane] = DB_FLOOR;
-        if (peakLogMode === mode) {
-          for (let e = peakLogEnd - 1; e >= Math.max(0, peakLogEnd - PEAK_LOG_CAP); e--) {
-            const i = e % PEAK_LOG_CAP;
-            if (peakLogAt[i] < from) break;
-            for (let lane = 0; lane < lanes.length; lane++) peakDb[lane] = Math.max(peakDb[lane], peakLogDb[i * 2 + lane]);
+        for (let lane = 0; lane < lanes.length; lane++) {
+          let target = DB_FLOOR;
+          if (peakLogMode === mode) {
+            for (let e = peakLogEnd - 1; e >= Math.max(0, peakLogEnd - PEAK_LOG_CAP); e--) {
+              const i = e % PEAK_LOG_CAP;
+              if (peakLogAt[i] < from) break;
+              target = Math.max(target, peakLogDb[i * 2 + lane]);
+            }
           }
+          peakDb[lane] = target >= peakDb[lane] ? target : Math.max(target, peakDb[lane] - PEAK_RELEASE_DB_PER_SEC * dt);
         }
       }
       peakCtx.clearRect(0, 0, W, H);
