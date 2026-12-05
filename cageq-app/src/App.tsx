@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
@@ -62,6 +62,18 @@ function statusEqual(a: Status, b: Status): boolean {
     a.config_source === b.config_source
   );
 }
+/** A handler with one identity for the component's lifetime that always runs the latest `fn`:
+ *  passed to a memoized child (ToneGrid) so the app's every re-render doesn't hand it new
+ *  functions and defeat the memo. Updated after commit, not during render: a transition's render
+ *  can be thrown away, and its closure must not become the live one. */
+function useStableHandler<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+  const ref = useRef(fn);
+  useLayoutEffect(() => {
+    ref.current = fn;
+  });
+  return useCallback((...args: A) => ref.current(...args), []);
+}
+const noop = () => {};
 type LoudnessMode = "Comparison" | "FinalVolume";
 type LoudnessSettings = { base_pregain_db: number; isp_headroom_db: number; mode: LoudnessMode };
 type LoudnessUpdate = { settings: LoudnessSettings; applied: ApplyResult | null };
@@ -1171,10 +1183,21 @@ function App() {
   // Measurement nerd overlays: fetch the raw + target curves when the measurement or
   // target changes (they share the dBr reference). Cleared on Dry / no measurement / flat
   // start — a flat slot has no measurement to chart, so this would just be a doomed RPC.
+  // Kept per (measurement, target), so switching between slots that share them hands the state
+  // the very same arrays and React skips the render: a fresh copy of identical curves re-rendered
+  // the whole app once more after every slot switch.
+  const curveCache = useRef(new Map<string, { raw: { f: number; db: number }[]; target: { f: number; db: number }[] | null }>());
   useEffect(() => {
     if (activeSlot === "Dry" || flat || !measurementPath) {
       setRawCurve(null);
       setTargetCurve(null);
+      return;
+    }
+    const key = `${measurementPath} ${targetPath}`;
+    const cached = curveCache.current.get(key);
+    if (cached) {
+      setRawCurve(cached.raw);
+      setTargetCurve(cached.target);
       return;
     }
     let cancelled = false;
@@ -1183,9 +1206,12 @@ function App() {
       target: targetPath || null,
     })
       .then((r) => {
+        const entry = { raw: r.raw_curve, target: r.target_curve?.length ? r.target_curve : null };
+        curveCache.current.set(key, entry);
+        if (curveCache.current.size > 8) curveCache.current.delete(curveCache.current.keys().next().value!);
         if (cancelled) return;
-        setRawCurve(r.raw_curve);
-        setTargetCurve(r.target_curve?.length ? r.target_curve : null);
+        setRawCurve(entry.raw);
+        setTargetCurve(entry.target);
       })
       .catch(() => {
         if (cancelled) return;
@@ -1623,9 +1649,11 @@ function App() {
   // Mark a commit boundary (gesture end / discrete action). The seal effect turns the captured
   // baseline into an undo entry — done in an effect, not here, so it reads the settled `stages`.
   const commitHistory = () => setCommitToken((t) => t + 1);
+  // Left alone when already empty: a fresh [] every slot switch re-rendered the whole app a second
+  // time right after the switch's own render, costing the scopes a frame at high refresh rates.
   const resetHistory = () => {
-    setUndoStack([]);
-    setRedoStack([]);
+    setUndoStack((u) => (u.length ? [] : u));
+    setRedoStack((r) => (r.length ? [] : r));
     historyBaseline.current = null;
   };
   // Seal a completed gesture into the undo stack. Keyed on commitToken (NOT stages) so it fires
@@ -1695,10 +1723,13 @@ function App() {
       isolateRef.current = null;
       setIsolate(null);
     }
-    setActiveSlot(slot);
-    if (slot !== "Dry") {
-      const raw = slotInputs[slot];
-      const s = raw && migrateInputs(raw); // upgrade pre-stages blob + backfill macros
+    const raw = slot !== "Dry" ? slotInputs[slot] : null;
+    const s = raw && migrateInputs(raw); // upgrade pre-stages blob + backfill macros
+    // The controls follow as a transition, so React renders them in a task of their own after
+    // this one has sent the switch: in the key's own task the render (~3 ms) plus the send held
+    // the main thread past a 240 Hz frame, and the scopes, drawn on it, visibly skipped one.
+    startTransition(() => {
+      setActiveSlot(slot);
       if (s) {
         setQuery(s.model);
         setMeasurementPath(s.measurementPath);
@@ -1707,6 +1738,8 @@ function App() {
         setInfrasoundAck(s.infrasoundAck ?? false);
         setStages(s.stages);
       }
+    });
+    if (slot !== "Dry") {
       if (!s) return; // empty slot: nothing written yet, user will configure + apply
       if (!hydrated[slot]) {
         // Restored-but-not-fitted this session — re-fit it (a one-time cost per slot).
@@ -1728,7 +1761,9 @@ function App() {
     try {
       setError("");
       const applied = await invoke<ApplyResult>("activate_slot", { slot });
-      setResult(applied);
+      // With the controls (above): an urgent update here could render ahead of that transition,
+      // the new slot's result under the old slot's controls for a frame.
+      startTransition(() => setResult(applied));
     } catch (e) {
       setError(String(e));
     }
@@ -2129,6 +2164,14 @@ function App() {
     requestApply(0);
     commitHistory();
   };
+  // The grid's handlers, stable for its memo (see `useStableHandler`).
+  const gridSolo = useStableHandler(toggleSolo);
+  const gridIsolate = useStableHandler(toggleIsolate);
+  const gridTone = useStableHandler(toggleToneLink);
+  const gridInput = useStableHandler((i: number, patch: Partial<CustomFilter>) => updateFilter(i, patch, 70));
+  const gridCommit = useStableHandler((i: number, patch: Partial<CustomFilter>) => updateFilter(i, patch, 0));
+  const gridAdd = useStableHandler(addFilter);
+  const gridRemove = useStableHandler(removeFilter);
   // The born-highlighted state is a one-shot cue: let the pulse play, then clear it (also
   // avoids a stale index lingering after later edits/reorders).
   useEffect(() => {
@@ -3656,7 +3699,7 @@ function App() {
                     {autoEqView ? (
                       <>
                         <p className="stage-hint">{tr("stages.autoeq.hint")}</p>
-                        <ToneGrid filters={autoEqBands} readOnly accent={AUTOEQ_COLOR} onInput={() => {}} onCommit={() => {}} onAdd={() => {}} onRemove={() => {}} />
+                        <ToneGrid filters={autoEqBands} readOnly accent={AUTOEQ_COLOR} onInput={noop} onCommit={noop} onAdd={noop} onRemove={noop} />
                         <p className="tg-hint">{tr("bands.autoeqReadonly")}</p>
                       </>
                     ) : (
@@ -3675,20 +3718,20 @@ function App() {
                           hoverIndex={hoverBand}
                           onHover={setHoverBand}
                           soloIndex={solo?.stage === activeStage ? solo.idx : null}
-                          onSolo={toggleSolo}
+                          onSolo={gridSolo}
                           isolateIndex={isolate?.stage === activeStage ? isolate.idx : null}
-                          onIsolate={toggleIsolate}
+                          onIsolate={gridIsolate}
                           toneIndex={toneOn && toneLink?.stage === activeStage ? toneLink.idx : null}
-                          onTone={toggleToneLink}
-                          onInput={(i, patch) => updateFilter(i, patch, 70)}
-                          onCommit={(i, patch) => updateFilter(i, patch, 0)}
-                          onAdd={addFilter}
+                          onTone={gridTone}
+                          onInput={gridInput}
+                          onCommit={gridCommit}
+                          onAdd={gridAdd}
                           allowHighPass={!highPassInSlot}
                           allowTilt={!tiltInStage(activeStage)}
                           sectionsLeft={MAX_BANDS - totalBandsUsed}
                           addDisabled={atMaxBands()}
                           addDisabledTitle={tr("errors.tooManyBands", { max: MAX_BANDS })}
-                          onRemove={removeFilter}
+                          onRemove={gridRemove}
                         />
                         {/* Always rendered (with reserved height) so switching to an empty stage
                             doesn't shrink the panel; the text just adapts to empty vs populated. */}

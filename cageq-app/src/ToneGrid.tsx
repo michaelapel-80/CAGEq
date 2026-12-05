@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { memo, useEffect, useRef, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { Band, expandTilts, FilterKind, HP_DEFAULT, HP_SLOPES, TILT_MAX_SLOPE } from "./biquad";
 import { fcHue, logNorm } from "./fcColor";
@@ -155,7 +155,10 @@ function KindGlyph({ kind }: { kind: FilterKind }) {
   );
 }
 
-export function ToneGrid({
+// Memoized: the app re-renders as a whole on every state change, and the grid was ~40% of each
+// such render (~1 ms); the props it gets are stable (see App's `useStableHandler`) unless the
+// bands or the grid's own state really changed.
+export const ToneGrid = memo(function ToneGrid({
   filters,
   disabled,
   readOnly,
@@ -502,4 +505,4 @@ export function ToneGrid({
       )}
     </div>
   );
-}
+});
