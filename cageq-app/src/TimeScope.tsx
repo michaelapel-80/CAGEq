@@ -625,8 +625,8 @@ export function TimeScope({
     const roll = new RollScope();
     let rollRate = 48000;
     let rollZeros = new Float32Array(0);
-    // Roll's peak lines: every peak reading (the same confirmed K-th largest over PEAK_SPAN_MS the
-    // triggered mode's lines take, per lane), logged at its position in the roll's sample count, so
+    // Roll's peak lines: each stream window's sample peak per lane (not the triggered lines'
+    // K-th largest, see the attack below), logged at its position in the roll's sample count, so
     // the lines can show the highest one still on screen — they follow the picture, not a hold
     // timer. A ring, newest at `peakLogEnd - 1`; cleared when the lanes change meaning (L/R vs mix).
     const peakLogAt = new Float64Array(PEAK_LOG_CAP);
@@ -764,30 +764,31 @@ export function TimeScope({
           // The rectified signal's K-th largest sample (PEAK_CONFIRM_MS) over the last PEAK_SPAN_MS.
           const confirmSamples = Math.max(1, Math.round(rate * (PEAK_CONFIRM_MS / 1000)));
           const span = Math.min(totalWritten, RING_CAP, Math.max(1, Math.round(rate * (PEAK_SPAN_MS / 1000))));
-          // Roll's log entry covers every new sample, should a window be longer than the span.
+          // Roll's log entry: the plain sample peak of every new sample (should a window be longer
+          // than the span, too), not the K-th largest — roll draws every sample, a transient's
+          // spike included, and K corroborating samples read drums low (measured on synthetic
+          // hits: snare 3 dB, hi-hat 13 dB, a two-cycle click not at all).
           const logSpan = Math.min(totalWritten, RING_CAP, Math.max(span, n));
-          if (magScratch.length < logSpan) magScratch = new Float64Array(logSpan);
+          if (magScratch.length < span) magScratch = new Float64Array(span);
           // Restart the log when the lanes change meaning, or the roll restarted (a rate change).
           if (peakLogMode !== mode || (peakLogEnd > 0 && roll.total < peakLogAt[(peakLogEnd - 1) % PEAK_LOG_CAP])) {
             peakLogMode = mode;
             peakLogEnd = 0;
           }
-          const magOf = (lane: number, from: number, len: number) => {
-            for (let j = 0; j < len; j++) {
-              const idx = phys(totalWritten - from + j);
+          for (let lane = 0; lane < lanes.length; lane++) {
+            for (let j = 0; j < span; j++) {
+              const idx = phys(totalWritten - span + j);
               magScratch[j] = Math.abs(mode === "mix" ? (ringL[idx] + ringR[idx]) / 2 : lane === 0 ? ringL[idx] : ringR[idx]);
             }
-          };
-          for (let lane = 0; lane < lanes.length; lane++) {
-            magOf(lane, span, span);
             const blockPeak = kthLargest(magScratch, span, confirmSamples);
             const blockDb = 20 * Math.log10(Math.max(blockPeak, 1e-6));
-            let logDb = blockDb;
-            if (logSpan > span) {
-              magOf(lane, logSpan, logSpan);
-              logDb = 20 * Math.log10(Math.max(kthLargest(magScratch, logSpan, confirmSamples), 1e-6));
+            let logPeak = 0;
+            for (let j = totalWritten - logSpan; j < totalWritten; j++) {
+              const idx = phys(j);
+              const v = Math.abs(mode === "mix" ? (ringL[idx] + ringR[idx]) / 2 : lane === 0 ? ringL[idx] : ringR[idx]);
+              if (v > logPeak) logPeak = v;
             }
-            peakLogDb[(peakLogEnd % PEAK_LOG_CAP) * 2 + lane] = logDb;
+            peakLogDb[(peakLogEnd % PEAK_LOG_CAP) * 2 + lane] = 20 * Math.log10(Math.max(logPeak, 1e-6));
             peakReading[lane] = blockDb;
             peakReadingAt[lane] = now;
             if (blockDb >= peakDb[lane]) {
