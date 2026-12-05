@@ -1,6 +1,6 @@
 import { useEffect, useRef, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
-import { Band, FilterKind, HP_DEFAULT, HP_SLOPES } from "./biquad";
+import { Band, FilterKind, HP_DEFAULT, HP_SLOPES, TILT_MAX_SLOPE } from "./biquad";
 import { fcHue, logNorm } from "./fcColor";
 import { ScrubNumber } from "./ScrubNumber";
 
@@ -74,6 +74,9 @@ export type ToneGridProps = {
   /** Whether the kind cycle may offer HighPass — false while the slot already has one (App.tsx
    *  allows one per slot). Defaults to true. */
   allowHighPass?: boolean;
+  /** Whether the kind cycle may offer Tilt — false while this stage already has one (App.tsx
+   *  allows one per stage: each costs up to six biquads). Defaults to true. */
+  allowTilt?: boolean;
 };
 
 const KINDS: FilterKind[] = ["Peaking", "LowShelf", "HighShelf", "Tilt", "HighPass"];
@@ -105,6 +108,9 @@ const fmtHz = (v: number) => (v >= 1000 ? `${+(v / 1000).toFixed(2)}k` : `${Math
 // as "1.2k Hz" once a bare " Hz" is appended, so aria strings carry the full unit here instead.
 const fmtHzUnit = (v: number) => (v >= 1000 ? `${+(v / 1000).toFixed(2)} kHz` : `${Math.round(v)} Hz`);
 const fmtGain = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1)}`;
+const fmtSlope = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(2)}`;
+/** A tilt's slope tints from this (dB/oct) up to full at ±TILT_MAX_SLOPE, like gain does. */
+const SLOPE_TINT_MIN = 0.1;
 
 // --- value-reactive tints -------------------------------------------------------------
 // A hair of colour so a strip's *setting* reads at a glance, without leaving the instrument
@@ -161,6 +167,7 @@ export function ToneGrid({
   toneIndex,
   onTone,
   allowHighPass = true,
+  allowTilt = true,
   onInput,
   onCommit,
   onAdd,
@@ -201,13 +208,17 @@ export function ToneGrid({
   }, [focusNonce]);
 
   const cycleKind = (i: number, kind: FilterKind) => {
-    const kinds = allowHighPass || kind === "HighPass" ? KINDS : KINDS.filter((k) => k !== "HighPass");
+    const offered = (k: FilterKind) => k === kind || ((k !== "HighPass" || allowHighPass) && (k !== "Tilt" || allowTilt));
+    const kinds = KINDS.filter(offered);
     const next = kinds[(kinds.indexOf(kind) + 1) % kinds.length];
     // Entering a high-pass starts it where it protects without taking anything audible (a band
     // cycled from a 1 kHz bell would otherwise become a 1 kHz high-pass); leaving one drops the
-    // slope, which only a high-pass carries.
-    if (next === "HighPass") onCommit(i, { kind: next, ...HP_DEFAULT, gain_db: 0 });
-    else onCommit(i, { kind: next, slope: undefined });
+    // slope, which only a high-pass carries. A tilt has no Q (0 marks it, see biquad.ts's
+    // `expandTilts`) and its `gain_db` is a slope, so it starts flat; leaving one restores a Q.
+    const q = kind === "Tilt" ? { q: 0.7 } : {};
+    if (next === "HighPass") onCommit(i, { kind: next, ...HP_DEFAULT, gain_db: 0, ...q });
+    else if (next === "Tilt") onCommit(i, { kind: next, gain_db: 0, q: 0, slope: undefined });
+    else onCommit(i, { kind: next, slope: undefined, ...q });
   };
 
   return (
@@ -220,13 +231,16 @@ export function ToneGrid({
         const name = macroLabel ?? t("bands.bandAt", { hz: fmtHzUnit(f.freq_hz) });
         // Value-reactive tints (see the WARM/COOL block above). The gain readout warms/cools
         // with the setting (log ramp); the fader just shows a static gradient fill up to the thumb.
+        // A tilt's gain column is its slope (dB/oct, ±TILT_MAX_SLOPE) rather than a gain.
+        const tilt = f.kind === "Tilt";
+        const [gMin, gMax] = tilt ? [-TILT_MAX_SLOPE, TILT_MAX_SLOPE] : [GAIN_MIN, GAIN_MAX];
         const gainTint = f.gain_db >= 0 ? WARM : COOL;
-        const gainAmt = logNorm(Math.abs(f.gain_db), GAIN_TINT_MIN_DB, GAIN_MAX) * 100;
-        const fillPct = `${((f.gain_db - GAIN_MIN) / (GAIN_MAX - GAIN_MIN)) * 100}%`;
+        const gainAmt = logNorm(Math.abs(f.gain_db), tilt ? SLOPE_TINT_MIN : GAIN_TINT_MIN_DB, gMax) * 100;
+        const fillPct = `${((f.gain_db - gMin) / (gMax - gMin)) * 100}%`;
         // Q tints either way from a neutral 1.0 — violet as it narrows, teal as it widens; the
         // amount is the log-distance from 1, normalised to its end (0.1 or 20) so both reach full.
         const qTint = f.q >= 1 ? Q_NARROW : Q_WIDE;
-        const qAmt = clamp01(Math.abs(Math.log(f.q)) / (f.q >= 1 ? Math.log(20) : -Math.log(0.1))) * 100;
+        const qAmt = f.q > 0 ? clamp01(Math.abs(Math.log(f.q)) / (f.q >= 1 ? Math.log(20) : -Math.log(0.1))) * 100 : 0;
         return (
           <div
             className={`tg-col${f.fixed ? " tg-col-fixed" : ""}${on ? "" : " tg-col-off"}${hoverIndex === i ? " tg-col-hover" : ""}${
@@ -344,16 +358,16 @@ export function ToneGrid({
                 <ScrubNumber
                   className="tg-num tg-gain"
                   value={f.gain_db}
-                  min={GAIN_MIN}
-                  max={GAIN_MAX}
+                  min={gMin}
+                  max={gMax}
                   mode="add"
-                  arrowStep={0.1}
-                  decimals={1}
-                  format={fmtGain}
+                  arrowStep={tilt ? 0.05 : 0.1}
+                  decimals={tilt ? 2 : 1}
+                  format={tilt ? fmtSlope : fmtGain}
                   disabled={inert}
                   style={tint(gainTint, gainAmt)}
                   name="band-gain"
-                  ariaLabel={t("bands.gainAria", { name, unit: "dB" })}
+                  ariaLabel={t("bands.gainAria", { name, unit: tilt ? "dB/oct" : "dB" })}
                   onInput={(v) => onInput(i, { gain_db: v })}
                   onCommit={(v) => onCommit(i, { gain_db: v })}
                 />
@@ -363,9 +377,9 @@ export function ToneGrid({
                     name="band-gain-fader"
                     type="range"
                     className="tg-fader"
-                    min={GAIN_MIN}
-                    max={GAIN_MAX}
-                    step={0.1}
+                    min={gMin}
+                    max={gMax}
+                    step={tilt ? 0.05 : 0.1}
                     value={f.gain_db}
                     disabled={inert}
                     style={{ "--fill": fillPct } as CSSProperties}
@@ -411,6 +425,12 @@ export function ToneGrid({
               <span className="tg-cell" title={t("bands.butterworthTitle")}>
                 <span className="tg-lbl">{t("bands.q")}</span>
                 <span className="tg-num tg-q-none">{t("bands.butterworth")}</span>
+              </span>
+            ) : tilt ? (
+              // No Q on a tilt either: the cell names the gain column's unit instead.
+              <span className="tg-cell" title={t("bands.tiltTitle")}>
+                <span className="tg-lbl">{t("bands.slopeLbl")}</span>
+                <span className="tg-num tg-q-none">{t("bands.slopeUnit")}</span>
               </span>
             ) : (
               <label className="tg-cell">

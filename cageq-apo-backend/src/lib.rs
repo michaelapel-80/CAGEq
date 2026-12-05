@@ -639,7 +639,7 @@ fn is_safe_state(cfg: ApoConfig) -> bool {
 }
 
 /// Translate the neutral domain type into the APO's own. Expands any `Tilt` filter into
-/// its constituent shelf pair first (`cageq_backend::expand_tilts`) — the engine's own
+/// its ladder of shelves first (`cageq_backend::expand_tilts`) — the engine's own
 /// `FilterKind` has no tilt of its own, by construction: see `expand_tilts`'s doc.
 pub fn to_apo_config(cfg: &DeviceConfig) -> ApoConfig {
     ApoConfig {

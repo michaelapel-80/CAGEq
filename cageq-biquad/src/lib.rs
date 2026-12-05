@@ -79,7 +79,7 @@ pub fn design(band: &Band, fs: f64, model: ResponseModel) -> Coeffs {
 }
 
 /// The filter shapes CAGEq builds cascades from. Mirrors `cageq_apo::dsp::FilterKind`; Tilt
-/// never reaches this level (it is expanded into a shelf pair upstream).
+/// never reaches this level (it is expanded into a ladder of shelves upstream).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Peaking,

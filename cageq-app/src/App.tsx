@@ -7,7 +7,7 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { LANGS, setLang, type LangCode } from "./i18n";
 import { loudnessDb } from "./kWeighting";
-import { Band, composedCurveDb, expandHighPass, highPassFc, HP_DEFAULT, logGrid, type ResponseModel } from "./biquad";
+import { Band, composedCurveDb, expandHighPass, expandTilts, highPassFc, HP_DEFAULT, logGrid, type ResponseModel, TILT_HI_HZ, TILT_LO_HZ, TILT_MAX_SLOPE } from "./biquad";
 import { EqChart, EQ_V_INSET_FRAC, Marker, PHASE_COLOR, PhaseCurve, RefCurve, Series, SpectrumData, SPEC_FFT_DEFAULT, SPEC_FFT_MIN, snapFftSize } from "./EqChart";
 import { ImpulseChart } from "./NerdCharts";
 import { appZoom, fitAppToWindow } from "./appZoom";
@@ -151,12 +151,26 @@ const defaultStages = (): Stages => ({
   tone: { enabled: true, bands: defaultTone() },
 });
 
+/** A tilt saved before the constant-slope tilt (0.22) was two complementary shelves at its `freq_hz`:
+ *  `gain_db` was the span between its two plateaus and `q` the shelves' Q. A tilt now has no Q (0 —
+ *  which is how the old ones are told apart) and `gain_db` is its slope in dB/oct. Converted to the
+ *  slope that spans the same `gain_db` across 20 Hz – 20 kHz, so the response's extremes are kept
+ *  and only its shape between them changes. */
+function migrateTilt<B extends { kind: FilterKind; gain_db: number; q: number }>(b: B): B {
+  if (b.kind !== "Tilt" || !(b.q > 0)) return b;
+  const slope = b.gain_db / Math.log2(TILT_HI_HZ / TILT_LO_HZ);
+  return { ...b, gain_db: Math.round(Math.max(-TILT_MAX_SLOPE, Math.min(TILT_MAX_SLOPE, slope)) * 100) / 100, q: 0 };
+}
+/** Whether a cached fit's filter list still holds a pre-0.22 tilt (see {@link migrateTilt}): the
+ *  backend would read its span as a slope, so such a fit is dropped and recomputed instead. */
+const hasLegacyTilt = (bands: Band[]) => bands.some((b) => b.kind === "Tilt" && b.q > 0);
+
 /** Coerce a persisted/partial stage set to the full shape: all three present, Tone's fixed
  *  macros guaranteed. Used on every load from slot / preset / resume data. */
 function normalizeStages(raw?: Partial<Stages> | null): Stages {
   const stage = (s: Partial<Stage> | undefined, isTone: boolean): Stage => ({
     enabled: s?.enabled ?? true,
-    bands: isTone ? ensureMacros(s?.bands ?? defaultTone()) : (s?.bands ?? []),
+    bands: (isTone ? ensureMacros(s?.bands ?? defaultTone()) : (s?.bands ?? [])).map(migrateTilt),
   });
   return { fit: stage(raw?.fit, false), content: stage(raw?.content, false), tone: stage(raw?.tone, true) };
 }
@@ -291,8 +305,8 @@ type LegacyPreset = {
 function normalizeLibrary(lib: { templates?: LegacyTemplate[]; presets?: LegacyPreset[] } | null): Library {
   const templates: FilterTemplate[] = (lib?.templates ?? []).map((t) =>
     t.stage
-      ? { id: t.id, name: t.name, stage: t.stage, bands: t.bands ?? [] }
-      : { id: t.id, name: t.name, stage: "tone", bands: ensureMacros(t.customFilters ?? []) },
+      ? { id: t.id, name: t.name, stage: t.stage, bands: (t.bands ?? []).map(migrateTilt) }
+      : { id: t.id, name: t.name, stage: "tone", bands: ensureMacros(t.customFilters ?? []).map(migrateTilt) },
   );
   const presets: UserPreset[] = (lib?.presets ?? []).map((p) => ({
     id: p.id,
@@ -1007,7 +1021,11 @@ function App() {
         // slots are hydrated (A/B switching is instant) and the active one can be written
         // *immediately*, skipping the ~1–2 s cold AutoEq fit. Falls back to a fresh fit
         // below when a slot has no cached fit (older resume blob / first run after update).
-        const fits = resume?.fits;
+        const cached = resume?.fits;
+        const fits = cached && {
+          A: cached.A && !hasLegacyTilt(cached.A.filters) ? cached.A : null,
+          B: cached.B && !hasLegacyTilt(cached.B.filters) ? cached.B : null,
+        };
         if (fits && useDev) {
           setSlotFits({ A: fits.A ?? null, B: fits.B ?? null });
           for (const s of ["A", "B"] as const) {
@@ -2639,6 +2657,8 @@ function App() {
   // One high-pass per slot, any stage: a second one only stacks slope onto the first, at up to
   // four more of the engine's slots. The grid stops offering the kind while one exists.
   const highPassInSlot = STAGE_ORDER.some((id) => stages[id].bands.some((b) => b.kind === "HighPass"));
+  // One tilt per stage: each costs up to six biquads, and two would only add up to one anyway.
+  const tiltInStage = (id: StageId) => stages[id].bands.some((b) => b.kind === "Tilt");
   // Infrasound notice: the applied correction's gain at 16 Hz, against the rest of the curve (the
   // preamp is a level for everything, not a lift of the infrasound). Keyed on the gain rather than
   // on the headphone type, which nothing here knows: an AutoEq fit for an open-back typically
@@ -2690,7 +2710,8 @@ function App() {
   // just the single-band add path — a preset stacked onto a slot that already has bands, or two
   // presets loaded into different stages in a row, reaches MAX_BANDS just as easily as clicking
   // Add repeatedly, and none of those other paths went through `addFilter`'s own guard.
-  const totalBandsUsed = autoEqCount + appliedCustom.length;
+  // A tilt counts as the shelves it expands to (up to six), which is what CAGEq's APO runs.
+  const totalBandsUsed = autoEqCount + expandTilts(appliedCustom).length;
 
   // Presets list alphabetically rather than in `library.presets`' own order (append-on-create,
   // stable-in-place on update via `upsert` — see there), which put a freshly-saved preset at the
@@ -3658,6 +3679,7 @@ function App() {
                           onCommit={(i, patch) => updateFilter(i, patch, 0)}
                           onAdd={addFilter}
                           allowHighPass={!highPassInSlot}
+                          allowTilt={!tiltInStage(activeStage)}
                           addDisabled={atMaxBands()}
                           addDisabledTitle={tr("errors.tooManyBands", { max: MAX_BANDS })}
                           onRemove={removeFilter}

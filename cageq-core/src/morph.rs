@@ -337,23 +337,34 @@ mod tests {
         approx(c[0], 0.0, 0.05);
     }
 
-    /// A `Tilt` band's curve must equal the complementary shelf pair it expands to
-    /// (`cageq_backend::expand_tilts`) — not a new curve shape of its own — and settle
-    /// near `-gain/2`/`+gain/2` well below/above its pivot.
+    /// A `Tilt` band is a straight line in dB over log frequency through 0 dB at its pivot,
+    /// within the ladder's ripple, in either model (`cageq_backend::expand_tilts`).
     #[test]
-    fn tilt_curve_matches_its_expanded_shelf_pair_and_settles_at_the_asymptotes() {
-        let tilt = vec![Filter { kind: FilterType::Tilt, freq_hz: 1000.0, gain_db: 6.0, q: 0.9 }];
-        let shelves = vec![
-            Filter { kind: FilterType::LowShelf, freq_hz: 1000.0, gain_db: -3.0, q: 0.9 },
-            Filter { kind: FilterType::HighShelf, freq_hz: 1000.0, gain_db: 3.0, q: 0.9 },
-        ];
-        let c_tilt = curve_db(&tilt, ResponseModel::Rbj);
-        let c_shelves = curve_db(&shelves, ResponseModel::Rbj);
-        for (a, b) in c_tilt.iter().zip(&c_shelves) {
-            approx(*a, *b, 1e-9);
+    fn tilt_curve_is_a_straight_line_through_its_pivot() {
+        let freqs: Vec<f64> = (0..=400).map(|i| 10.0 * 2400f64.powf(i as f64 / 400.0)).collect();
+        for model in [ResponseModel::Rbj, ResponseModel::AnalogMatched] {
+            for (pivot, slope) in [(1000.0, 1.0), (1000.0, -3.0), (300.0, 2.0), (4000.0, -0.5)] {
+                let c = curve_db_on(&[Filter { kind: FilterType::Tilt, freq_hz: pivot, gain_db: slope, q: 0.0 }], &freqs, model);
+                let line = |f: f64| slope * (f / pivot).log2();
+                let at = |hz: f64| c[freqs.iter().position(|&f| f >= hz).unwrap()];
+                let tag = format!("{model:?} {slope:+} dB/oct @ {pivot} Hz");
+                let m = slope.abs();
+                // On the line through the middle: RBJ within 0.1 dB per dB/oct (its top shelves
+                // cramp toward Nyquist, which already shows by 5 kHz), the matched model 0.02.
+                let tol = if model == ResponseModel::Rbj { 0.1 } else { 0.02 } * m + 0.005;
+                for (&f, &db) in freqs.iter().zip(&c) {
+                    if (100.0..=5000.0).contains(&f) {
+                        assert!((db - line(f)).abs() <= tol, "{tag}: {:+.3} dB off the line at {f:.0} Hz", db - line(f));
+                    }
+                }
+                let at_pivot = curve_db_on(&[Filter { kind: FilterType::Tilt, freq_hz: pivot, gain_db: slope, q: 0.0 }], &[pivot], model)[0];
+                assert!(at_pivot.abs() <= tol, "{tag}: {at_pivot:+.3} dB at the pivot");
+                // The ends round off (the shelves' skirts: ~0.46 dB per dB/oct at 20 Hz) and the
+                // slope fades out below 20 Hz rather than carrying on into infrasound.
+                assert!((at(20.0) - line(20.0)).abs() <= 0.5 * m, "{tag}: 20 Hz {:+.2} off the line", at(20.0) - line(20.0));
+                assert!((at(20.0) - at(10.0)).abs() <= 0.35 * m, "{tag}: still {:+.2} dB/oct below 20 Hz", at(20.0) - at(10.0));
+            }
         }
-        approx(c_tilt[0], -3.0, 0.5); // well below 1 kHz (grid starts at 20 Hz)
-        approx(*c_tilt.last().unwrap(), 3.0, 0.5); // well above (grid ends at 20 kHz)
     }
 
     /// A high-pass section has no gain to fade, so a one-sided one switches at the midpoint

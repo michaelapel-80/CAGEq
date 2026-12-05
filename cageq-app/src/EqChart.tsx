@@ -5,7 +5,7 @@ import { APP_ZOOM_EVENT } from "./appZoom";
 import { spectrumAt } from "./streams";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { Band, composedCurveDb, highPassFc, HP_SLOPES, logGrid, phaseDeg, type FadingCurve, type ResponseModel, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
+import { Band, composedCurveDb, highPassFc, HP_SLOPES, logGrid, TILT_MAX_SLOPE, phaseDeg, type FadingCurve, type ResponseModel, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
 import { fftWindowMs } from "./fftWindow";
 import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
@@ -512,6 +512,9 @@ export function EqChart({
   const DBL_MS = 450;
   const DBL_DIST = 16; // screen px — did the pointer barely move between the two clicks?
   const [dragIdx, setDragIdx] = useState<number | null>(null);
+  // A tilt's node drags its slope *relatively*: where the press landed (dB on the axis) and the
+  // slope then. Its node sits on 0 dB at the pivot, which has no gain to follow the pointer to.
+  const tiltDrag = useRef<{ db: number; slope: number } | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   // Legend visibility: `overrides` holds only ids the user has clicked; everything else
   // falls back to its `defaultHidden` prop (so opt-in "nerd" layers start off, and a fresh
@@ -627,6 +630,12 @@ export function EqChart({
         const i = HP_SLOPES.indexOf((band.slope ?? 24) as (typeof HP_SLOPES)[number]);
         const next = HP_SLOPES[clamp(i + (e.deltaY > 0 ? -1 : 1), 0, HP_SLOPES.length - 1)];
         if (next !== band.slope) nodes.onChange(hoverIdx, { slope: next });
+        return;
+      }
+      if (band.kind === "Tilt") {
+        // No Q either; the wheel steps the slope (up = steeper rise to the treble).
+        const next = clamp(band.gain_db + (e.deltaY > 0 ? -0.1 : 0.1), -TILT_MAX_SLOPE, TILT_MAX_SLOPE);
+        nodes.onChange(hoverIdx, { gain_db: Math.round(next * 100) / 100 });
         return;
       }
       const factor = e.deltaY > 0 ? 1 / 1.12 : 1.12;
@@ -1425,8 +1434,10 @@ export function EqChart({
       {nodes && !nodes.disabled && nodes.bands.map((b, i) => {
         // A high-pass has no gain: its node sits on its own corner, -3 dB at Fc for every slope.
         const highPass = b.kind === "HighPass";
+        // A tilt's sits on its pivot, where it crosses 0 dB; `gain_db` is its slope in dB/oct.
+        const tilt = b.kind === "Tilt";
         const cx = x(clamp(b.freq_hz, F_MIN, F_MAX));
-        const cy = y(clamp(highPass ? -3 : b.gain_db, yMin, yMax));
+        const cy = y(clamp(highPass ? -3 : tilt ? 0 : b.gain_db, yMin, yMax));
         const active = dragIdx === i || hoverIdx === i || nodes.hoverIdx === i;
         const isNew = nodes.highlightIdx === i;
         // Fixed macro bands (Bass/Treble/Air) ride along at runtime even though the type is
@@ -1454,6 +1465,7 @@ export function EqChart({
                 // Without preventDefault the browser's native selection drag races ours.
                 e.preventDefault();
                 (e.target as Element).setPointerCapture(e.pointerId);
+                tiltDrag.current = tilt ? { db: invY(toViewBox(e.clientX, e.clientY).vy), slope: b.gain_db } : null;
                 setDragIdx(i);
               }}
               onPointerMove={(e) => {
@@ -1472,6 +1484,12 @@ export function EqChart({
                 }
                 const { vx, vy } = toViewBox(e.clientX, e.clientY);
                 const freq_hz = Math.round(clamp(invX(vx), F_MIN, F_MAX));
+                if (tilt && tiltDrag.current) {
+                  // 8 dB of vertical travel per dB/oct: the full ±3 over about a typical chart's height.
+                  const slope = tiltDrag.current.slope + (invY(vy) - tiltDrag.current.db) / 8;
+                  nodes.onChange(i, { freq_hz, gain_db: Math.round(clamp(slope, -TILT_MAX_SLOPE, TILT_MAX_SLOPE) * 100) / 100 });
+                  return;
+                }
                 nodes.onChange(i, highPass ? { freq_hz } : { freq_hz, gain_db: Math.round(clamp(invY(vy), -20, 20) * 10) / 10 });
               }}
               onPointerUp={(e) => {
@@ -1493,7 +1511,11 @@ export function EqChart({
             {active && (
               <text x={cx} y={cy - 11} textAnchor="middle" fontSize="9.5" fill="currentColor" opacity={0.8}>
                 {b.freq_hz >= 1000 ? `${(b.freq_hz / 1000).toFixed(2)}k` : b.freq_hz} Hz ·{" "}
-                {highPass ? `${b.slope ?? 24} dB/oct` : `${b.gain_db > 0 ? "+" : ""}${b.gain_db.toFixed(1)} dB · Q ${b.q.toFixed(2)}`}
+                {highPass
+                  ? `${b.slope ?? 24} dB/oct`
+                  : tilt
+                    ? `${b.gain_db > 0 ? "+" : ""}${b.gain_db.toFixed(2)} dB/oct`
+                    : `${b.gain_db > 0 ? "+" : ""}${b.gain_db.toFixed(1)} dB · Q ${b.q.toFixed(2)}`}
               </text>
             )}
           </g>

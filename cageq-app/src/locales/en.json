@@ -128,6 +128,8 @@
     "slopeTitle": "{{slope}} dB per octave below the corner",
     "butterworth": "BW",
     "butterworthTitle": "Butterworth: maximally flat with no resonance, -3 dB at the corner for every slope. There is no Q to set.",
+    "slopeLbl": "Slope",
+    "tiltTitle": "Tilt: rotates the whole response around its pivot at a constant slope from 20 Hz to 20 kHz, flat outside. There is no Q to set; the fader sets the slope in dB per octave.",
     "removeTitle": "Remove this band",
     "removeAria": "Remove {{name}}",
     "fixedTitle": "{{macro}} macro — always available, can't be removed",

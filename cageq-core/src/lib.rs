@@ -254,7 +254,7 @@ pub(crate) fn biquad_band(f: &Filter) -> cageq_biquad::Band {
         FilterType::HighShelf => cageq_biquad::Kind::HighShelf,
         FilterType::Bandpass => cageq_biquad::Kind::Bandpass,
         FilterType::HighPass => cageq_biquad::Kind::HighPass,
-        FilterType::Tilt => unreachable!("tilts are expanded into shelf pairs before any band is designed"),
+        FilterType::Tilt => unreachable!("tilts are expanded into shelf ladders before any band is designed"),
     };
     cageq_biquad::Band { kind, freq_hz: f.freq_hz, gain_db: f.gain_db, q: f.q }
 }
@@ -389,7 +389,9 @@ pub(crate) fn validate_filters(filters: &[Filter]) -> Result<(), CoreError> {
         if !f.freq_hz.is_finite() || f.freq_hz <= 0.0 {
             return Err(CoreError::InvalidFilter(format!("{:?} band: freq_hz must be positive and finite, got {}", f.kind, f.freq_hz)));
         }
-        if !f.q.is_finite() || f.q <= 0.0 {
+        // A tilt has no Q (its shelves' is fixed; see `cageq_backend::expand_tilts`): it arrives
+        // as 0, and nothing downstream reads it.
+        if f.kind != FilterType::Tilt && (!f.q.is_finite() || f.q <= 0.0) {
             return Err(CoreError::InvalidFilter(format!("{:?} band at {} Hz: q must be positive and finite, got {}", f.kind, f.freq_hz, f.q)));
         }
         if !f.gain_db.is_finite() {

@@ -51,11 +51,16 @@ pub enum FilterType {
     HighShelf,
     /// No gain (unity-peak); used only by the "isolate" audition.
     Bandpass,
-    /// Pivots the spectrum around `freq_hz`: cut below, boost above (or vice versa for a
-    /// negative `gain_db`), `gain_db` the *total* span between the two asymptotes. Not a
-    /// biquad of its own — see [`expand_tilts`], which every backend/curve consumer must
-    /// run before matching on `FilterType`, since neither EqualizerAPO nor the RBJ
-    /// cookbook has a native single-stage tilt.
+    /// A constant-slope tilt: a straight line in dB over log frequency, through 0 dB at the
+    /// pivot `freq_hz`, rising `gain_db` **dB per octave** (falling for a negative one) across
+    /// [`TILT_LO_HZ`]..[`TILT_HI_HZ`] and flat outside it. `q` is 0: a tilt has none (its
+    /// sections' Q is fixed, [`TILT_SECTION_Q`]). Not a biquad of its own — see
+    /// [`expand_tilts`], which every backend/curve consumer must run before matching on
+    /// `FilterType`, since neither EqualizerAPO nor the RBJ cookbook has a native tilt.
+    ///
+    /// (Until 0.22 a tilt was two complementary shelves at the pivot, `gain_db` the span
+    /// between them and `q` their Q, always > 0. The frontend converts any it loads; nothing
+    /// past it sees one.)
     Tilt,
     /// One second-order high-pass section at `freq_hz` with damping set by `q` (EqAPO's `HPQ`,
     /// the RBJ cookbook's HPF); `gain_db` is ignored. The user-facing control is a slope
@@ -76,24 +81,74 @@ pub struct Filter {
     pub q: f64,
 }
 
-/// Expand every [`FilterType::Tilt`] into the pair of complementary shelves that
-/// actually realise it — a low shelf cut and a high shelf boost of equal-and-opposite
-/// magnitude, pivoting at the same `freq_hz` — and pass every other filter through
-/// unchanged. Every match on [`FilterType`] downstream of the domain layer (a backend's
-/// wire format, the RBJ coefficient math, the chart's curve composition) must call this
-/// first: none of those have — or need — a native single-stage tilt, since this
-/// substitution is exact and reuses shelf math they already implement.
+/// The range a [`FilterType::Tilt`] keeps its slope over; it flattens outside. Below 20 Hz
+/// it has to: a downward tilt carried on would keep boosting into infrasound.
+pub const TILT_LO_HZ: f64 = 20.0;
+pub const TILT_HI_HZ: f64 = 20_000.0;
+/// How far apart a tilt's shelves sit, octaves. Spacing barely matters for the ripple (it is
+/// the ends that deviate, where the slope has to stop): 2 octaves keeps it within 0.1 dB p-p
+/// at 1 dB/oct and 0.3 dB at 3 dB/oct, in at most [`TILT_MAX_SECTIONS`] biquads.
+pub const TILT_SPACING_OCTAVES: f64 = 2.0;
+/// The tilt's shelves' Q. At 0.5 an RBJ shelf's poles and zeros are double and real, i.e. two
+/// coincident first-order shelves — the ladder of alternating real poles and zeros that any
+/// constant-slope IIR filter is, written as lines EqAPO already understands.
+pub const TILT_SECTION_Q: f64 = 0.5;
+/// The most sections one tilt expands to: the 10 octaves of [`TILT_LO_HZ`]..[`TILT_HI_HZ`] in
+/// [`TILT_SPACING_OCTAVES`] steps, plus one for the pivot splitting a step. The slot budget the
+/// APO's `MAX_BANDS` has to leave per tilt.
+pub const TILT_MAX_SECTIONS: usize = 6;
+/// The steepest slope the UI offers (dB/oct, either way): 30 dB across the band already.
+pub const TILT_MAX_SLOPE: f64 = 3.0;
+
+/// Expand every [`FilterType::Tilt`] into the shelves that realise it, and pass every other
+/// filter through unchanged. Every match on [`FilterType`] downstream of the domain layer (a
+/// backend's wire format, the coefficient math, the chart's curve composition) must call this
+/// first: none of those have — or need — a native tilt, since a ladder of ordinary shelves
+/// *is* one.
+///
+/// The ladder: the band [`TILT_LO_HZ`]..[`TILT_HI_HZ`] is cut at the pivot and then every
+/// [`TILT_SPACING_OCTAVES`] outward from it; each step gets one shelf at its (geometric)
+/// middle, a low shelf below the pivot and a high shelf above, with a gain of the slope times
+/// the step's width. So each shelf supplies its own stretch of the line, the low shelves leave
+/// everything above them alone and the high shelves everything below, and the curve passes
+/// through 0 dB at the pivot. The outermost step on each side is cut short by the band's edge
+/// and gets a proportionally smaller shelf; moving the pivot so changes every shelf
+/// continuously, and a step that shrinks away takes its shelf's gain to 0 before it goes,
+/// so a pivot drag never steps.
 ///
 /// Callers can call this unconditionally; a filter list with no `Tilt` in it round-trips
-/// through unchanged (aside from being cloned into a new `Vec`).
+/// through unchanged (aside from being cloned into a new `Vec`). Mirrored by biquad.ts's
+/// `expandTilts` and the sidecar's `_tilt_sections`.
 pub fn expand_tilts(filters: &[Filter]) -> Vec<Filter> {
     let mut out = Vec::with_capacity(filters.len());
     for f in filters {
         if f.kind == FilterType::Tilt {
-            out.push(Filter { kind: FilterType::LowShelf, freq_hz: f.freq_hz, gain_db: -f.gain_db / 2.0, q: f.q });
-            out.push(Filter { kind: FilterType::HighShelf, freq_hz: f.freq_hz, gain_db: f.gain_db / 2.0, q: f.q });
+            out.extend(tilt_sections(f.freq_hz, f.gain_db));
         } else {
             out.push(*f);
+        }
+    }
+    out
+}
+
+/// A tilt's shelves (see [`expand_tilts`]): low shelves outward below the pivot, then high
+/// shelves outward above it.
+fn tilt_sections(pivot_hz: f64, slope: f64) -> Vec<Filter> {
+    let (lo, hi) = (TILT_LO_HZ.log2(), TILT_HI_HZ.log2());
+    let p = pivot_hz.log2().clamp(lo, hi);
+    let mut out = Vec::with_capacity(TILT_MAX_SECTIONS);
+    for (dir, kind) in [(-1.0, FilterType::LowShelf), (1.0, FilterType::HighShelf)] {
+        let mut k = 0.0;
+        loop {
+            // This step's extent (log2 Hz), clipped to the band.
+            let near = p + dir * k * TILT_SPACING_OCTAVES;
+            let far = (p + dir * (k + 1.0) * TILT_SPACING_OCTAVES).clamp(lo, hi);
+            let width = (far - near) * dir;
+            if width <= 1e-9 {
+                break;
+            }
+            out.push(Filter { kind, freq_hz: 2f64.powf((near + far) / 2.0), gain_db: dir * slope * width, q: TILT_SECTION_Q });
+            k += 1.0;
         }
     }
     out
@@ -439,34 +494,74 @@ mod tests {
     }
 
     #[test]
-    fn expand_tilts_splits_into_complementary_shelves() {
-        let tilt = Filter { kind: FilterType::Tilt, freq_hz: 500.0, gain_db: 6.0, q: 0.9 };
+    fn a_tilt_expands_to_a_ladder_of_shelves_either_side_of_its_pivot() {
+        let tilt = Filter { kind: FilterType::Tilt, freq_hz: 1000.0, gain_db: 1.5, q: 0.0 };
         let out = expand_tilts(&[tilt]);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].kind, FilterType::LowShelf);
-        assert_eq!(out[0].freq_hz, 500.0);
-        assert_eq!(out[0].gain_db, -3.0);
-        assert_eq!(out[0].q, 0.9);
-        assert_eq!(out[1].kind, FilterType::HighShelf);
-        assert_eq!(out[1].freq_hz, 500.0);
-        assert_eq!(out[1].gain_db, 3.0);
-        assert_eq!(out[1].q, 0.9);
+        let below: Vec<_> = out.iter().filter(|f| f.kind == FilterType::LowShelf).collect();
+        let above: Vec<_> = out.iter().filter(|f| f.kind == FilterType::HighShelf).collect();
+        assert_eq!(below.len() + above.len(), out.len());
+        assert!(below.iter().all(|f| f.freq_hz < 1000.0) && above.iter().all(|f| f.freq_hz > 1000.0));
+        assert!(out.iter().all(|f| f.q == TILT_SECTION_Q));
+        // The shelves' gains add up to the line's value at each end of the band.
+        let sum = |v: &[&Filter]| v.iter().map(|f| f.gain_db).sum::<f64>();
+        assert!((sum(&below) + 1.5 * (1000f64 / TILT_LO_HZ).log2()).abs() < 1e-9);
+        assert!((sum(&above) - 1.5 * (TILT_HI_HZ / 1000.0).log2()).abs() < 1e-9);
+        // Full steps nearest the pivot: one octave out, and the slope times the spacing.
+        assert!((below[0].freq_hz - 500.0).abs() < 1e-9 && (below[0].gain_db + 3.0).abs() < 1e-9);
+        assert!((above[0].freq_hz - 2000.0).abs() < 1e-9 && (above[0].gain_db - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_tilt_never_needs_more_than_its_section_budget() {
+        let mut hz = TILT_LO_HZ;
+        while hz <= TILT_HI_HZ {
+            let n = expand_tilts(&[Filter { kind: FilterType::Tilt, freq_hz: hz, gain_db: 1.0, q: 0.0 }]).len();
+            assert!(n <= TILT_MAX_SECTIONS, "{n} sections at a {hz} Hz pivot");
+            hz *= 1.01;
+        }
+    }
+
+    /// Dragging the pivot moves every shelf a little, never a lot: the step cut short by the
+    /// band's edge shrinks its shelf to nothing before the shelf goes, and a new one comes in
+    /// from nothing. Compared section by section from the pivot outward, plus any extra one.
+    #[test]
+    fn a_pivot_drag_changes_the_shelves_continuously() {
+        let at = |hz: f64| expand_tilts(&[Filter { kind: FilterType::Tilt, freq_hz: hz, gain_db: 2.0, q: 0.0 }]);
+        let mut hz = 25.0;
+        while hz < 18_000.0 {
+            let (a, b) = (at(hz), at(hz * 1.001));
+            for kind in [FilterType::LowShelf, FilterType::HighShelf] {
+                let a: Vec<_> = a.iter().filter(|f| f.kind == kind).collect();
+                let b: Vec<_> = b.iter().filter(|f| f.kind == kind).collect();
+                for i in 0..a.len().max(b.len()) {
+                    match (a.get(i), b.get(i)) {
+                        (Some(x), Some(y)) => {
+                            assert!((x.gain_db - y.gain_db).abs() < 0.02, "{kind:?} {i} at {hz} Hz: {} -> {}", x.gain_db, y.gain_db);
+                            assert!((y.freq_hz / x.freq_hz).log2().abs() < 0.01);
+                        }
+                        (Some(f), None) | (None, Some(f)) => assert!(f.gain_db.abs() < 0.02, "{kind:?} {i} at {hz} Hz appeared at {}", f.gain_db),
+                        (None, None) => unreachable!(),
+                    }
+                }
+            }
+            hz *= 1.001;
+        }
     }
 
     #[test]
     fn expand_tilts_preserves_order_and_mixes_kinds() {
         let filters = [
             Filter { kind: FilterType::Peaking, freq_hz: 100.0, gain_db: 1.0, q: 1.0 },
-            Filter { kind: FilterType::Tilt, freq_hz: 2000.0, gain_db: -4.0, q: 0.7 },
+            Filter { kind: FilterType::Tilt, freq_hz: 2000.0, gain_db: -1.0, q: 0.0 },
             Filter { kind: FilterType::Bandpass, freq_hz: 300.0, gain_db: 0.0, q: 2.0 },
         ];
         let out = expand_tilts(&filters);
-        assert_eq!(out.len(), 4);
+        let n = out.len();
         assert_eq!(out[0].kind, FilterType::Peaking);
-        assert_eq!(out[1].kind, FilterType::LowShelf);
-        assert_eq!(out[1].gain_db, 2.0);
-        assert_eq!(out[2].kind, FilterType::HighShelf);
-        assert_eq!(out[2].gain_db, -2.0);
-        assert_eq!(out[3].kind, FilterType::Bandpass);
+        assert!(out[1..n - 1].iter().all(|f| matches!(f.kind, FilterType::LowShelf | FilterType::HighShelf)));
+        // A downward tilt: lifted below the pivot, cut above.
+        assert!(out[1].kind == FilterType::LowShelf && out[1].gain_db > 0.0);
+        assert!(out[n - 2].kind == FilterType::HighShelf && out[n - 2].gain_db < 0.0);
+        assert_eq!(out[n - 1].kind, FilterType::Bandpass);
     }
 }

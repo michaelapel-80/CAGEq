@@ -131,22 +131,27 @@ fn safe_state_is_written_and_recognised_at_startup() {
     assert_eq!(decide_startup(&state, Some("deadbeef")), StartupDecision::SafeStateStillActive);
 }
 
-/// A `Tilt` band has no EqAPO token of its own — it must reach the file as the two
-/// ordinary `LSC`/`HSC` lines EqAPO already understands (see `cageq_backend::expand_tilts`).
+/// A `Tilt` band has no EqAPO token of its own — it must reach the file as ordinary `LSC`/`HSC`
+/// lines EqAPO already understands: its ladder of Q 0.5 shelves (see `cageq_backend::expand_tilts`).
 #[test]
-fn a_tilt_band_is_written_as_a_complementary_lsc_hsc_pair() {
+fn a_tilt_band_is_written_as_a_ladder_of_lsc_hsc_lines() {
     let tmp = TempDir::new("tilt");
     let configs = vec![DeviceConfig {
         model: Default::default(),
         device: "USB DAC".to_string(),
         preamp_db: 0.0,
-        filters: vec![Filter { kind: FilterType::Tilt, freq_hz: 500.0, gain_db: 6.0, q: 0.9 }],
+        // 1 dB/oct through 500 Hz.
+        filters: vec![Filter { kind: FilterType::Tilt, freq_hz: 500.0, gain_db: 1.0, q: 0.0 }],
     }];
 
     apply(tmp.dir(), &configs).unwrap();
     let cageq = tmp.read(CAGEQ_FILENAME);
-    assert!(cageq.contains("Filter 1: ON LSC Fc 500 Hz Gain -3.0 dB Q 0.90"), "{cageq}");
-    assert!(cageq.contains("Filter 2: ON HSC Fc 500 Hz Gain 3.0 dB Q 0.90"), "{cageq}");
+    // The two shelves next to the pivot, each covering two octaves.
+    assert!(cageq.contains("ON LSC Fc 250 Hz Gain -2.0 dB Q 0.50"), "{cageq}");
+    assert!(cageq.contains("ON HSC Fc 1000 Hz Gain 2.0 dB Q 0.50"), "{cageq}");
+    let lines = cageq.lines().filter(|l| l.starts_with("Filter ")).collect::<Vec<_>>();
+    assert_eq!(lines.len(), cageq_backend::TILT_MAX_SECTIONS, "{cageq}");
+    assert!(lines.iter().all(|l| l.contains(" LSC ") || l.contains(" HSC ")), "{cageq}");
 }
 
 /// Equalizer APO designs its own RBJ filters from `PK`/`LSC`/`HSC` lines, so it cannot realise

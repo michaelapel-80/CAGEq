@@ -294,18 +294,44 @@ def _peq_filter(cls, f, fs, fc, gain, q):
                min_q=0.01, max_q=100.0, min_gain=-60.0, max_gain=60.0)
 
 
+# A constant-slope tilt as a ladder of shelves: mirrors `cageq_backend::expand_tilts` (whose
+# doc has the design) and biquad.ts's `expandTilts`; keep the three in step.
+TILT_LO_HZ = 20.0
+TILT_HI_HZ = 20000.0
+TILT_SPACING_OCTAVES = 2.0
+TILT_SECTION_Q = 0.5
+
+
+def _tilt_sections(pivot_hz, slope):
+    """A tilt's shelves as (kind, fc, gain, q): low shelves outward below the pivot, then high
+    shelves outward above it, each the slope times its step's width (octaves)."""
+    lo, hi = math.log2(TILT_LO_HZ), math.log2(TILT_HI_HZ)
+    p = min(max(math.log2(pivot_hz), lo), hi)
+    out = []
+    for direction, kind in ((-1.0, "LowShelf"), (1.0, "HighShelf")):
+        k = 0
+        while True:
+            near = p + direction * k * TILT_SPACING_OCTAVES
+            far = min(max(p + direction * (k + 1) * TILT_SPACING_OCTAVES, lo), hi)
+            width = (far - near) * direction
+            if width <= 1e-9:
+                break
+            out.append((kind, 2.0 ** ((near + far) / 2.0), direction * slope * width, TILT_SECTION_Q))
+            k += 1
+    return out
+
+
 def _custom_filters(params, f, fs):
     """Parse the user's custom filters into EqAPO-shaped dicts plus
     their combined response in dB on grid `f`. Each is an AutoEq PEQ filter (same
     biquad model as the fit), so it composes additively with the AutoEq bands; the
     combined curve then drives the loudness match and clipping ceiling.
 
-    `Tilt` has no AutoEq PEQ class of its own — pivots the spectrum around `freq_hz`,
-    realised the same way every other consumer does (`cageq_backend::expand_tilts` /
-    biquad.ts's `expandTilts`): a low-shelf cut plus a high-shelf boost of equal and
-    opposite magnitude, `gain_db` split across them, at the same corner/Q. Only the
-    *curve* is expanded here — the echoed dict stays the single Tilt entry the caller
-    sent, so the band round-trips as one control, not two."""
+    `Tilt` has no AutoEq PEQ class of its own — a constant `gain_db` dB/oct through 0 dB at
+    `freq_hz`, realised the same way every other consumer does (`cageq_backend::expand_tilts` /
+    biquad.ts's `expandTilts`): a ladder of shelves, `_tilt_sections`. It has no Q (it arrives
+    as 0). Only the *curve* is expanded here — the echoed dict stays the single Tilt entry the
+    caller sent, so the band round-trips as one control."""
     out, curve = [], np.zeros(len(f))
     for cf in params.get("custom_filters") or []:
         kind = cf.get("kind")
@@ -317,13 +343,13 @@ def _custom_filters(params, f, fs):
         # JSON representation). Reject here instead, same as any other malformed input.
         if not math.isfinite(fc) or fc <= 0.0:
             raise ValueError(f"custom filter {kind!r}: freq_hz must be positive and finite, got {fc!r}")
-        if not math.isfinite(q) or q <= 0.0:
+        if kind != "Tilt" and (not math.isfinite(q) or q <= 0.0):
             raise ValueError(f"custom filter {kind!r} at {fc} Hz: q must be positive and finite, got {q!r}")
         if not math.isfinite(gain):
             raise ValueError(f"custom filter {kind!r} at {fc} Hz: gain_db must be finite, got {gain!r}")
         if kind == "Tilt":
-            curve = curve + _peq_filter(autoeq_peq.LowShelf, f, fs, fc, -gain / 2.0, q).fr
-            curve = curve + _peq_filter(autoeq_peq.HighShelf, f, fs, fc, gain / 2.0, q).fr
+            for sk, sfc, sgain, sq in _tilt_sections(fc, gain):
+                curve = curve + _peq_filter(_CUSTOM_FILTER_CLASSES[sk], f, fs, sfc, sgain, sq).fr
         else:
             cls = _CUSTOM_FILTER_CLASSES.get(kind)
             if cls is None:

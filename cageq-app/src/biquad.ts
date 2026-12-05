@@ -93,23 +93,55 @@ const expandBands = (bands: Band[]): Band[] => expandTilts(expandHighPass(bands)
  */
 export const undistortable = (bands: Band[]): Band[] => expandBands(bands).filter((b) => b.kind !== "HighPass");
 
+/** A tilt's band: constant slope from here to {@link TILT_HI_HZ}, flat outside. */
+export const TILT_LO_HZ = 20;
+export const TILT_HI_HZ = 20000;
+/** Octaves each shelf of a tilt's ladder covers. */
+export const TILT_SPACING_OCTAVES = 2;
+/** Every ladder shelf's Q: an RBJ shelf at 0.5 has a double real pole and zero — two coincident
+ *  first-order sections, the building block of a constant-slope ladder. */
+export const TILT_SECTION_Q = 0.5;
+/** The most shelves one tilt ever expands to, wherever its pivot sits. */
+export const TILT_MAX_SECTIONS = 6;
+/** The slope limit, ±dB/oct. */
+export const TILT_MAX_SLOPE = 3;
+
 /**
- * Expand every `Tilt` band into the complementary shelf pair that actually realises it
- * — a low-shelf cut and a high-shelf boost of equal-and-opposite magnitude, pivoting at
- * the same `freq_hz` — passing every other band through unchanged. Mirrors
- * `cageq_backend::expand_tilts` (Rust); {@link coefficients} has no tilt formula of its
- * own, by the same reasoning as that function's doc: neither EqualizerAPO nor the RBJ
- * cookbook has a native single-stage tilt, so every entry point below that walks a
- * `Band[]` expands first (via `expandBands`, which also splits a high-pass into sections).
+ * Expand every `Tilt` band into the ladder of shelves that realises it, passing every other band
+ * through unchanged. A tilt is `gain_db` dB/oct through 0 dB at its pivot `freq_hz`, over
+ * {@link TILT_LO_HZ}–{@link TILT_HI_HZ}; it has no Q (`q` is 0). Mirrors
+ * `cageq_backend::expand_tilts` (Rust, which has the design) and the sidecar's `_tilt_sections`;
+ * keep the three in step. {@link coefficients} has no tilt formula of its own: every entry point
+ * below that walks a `Band[]` expands first (via `expandBands`, which also splits a high-pass
+ * into sections).
  */
-export function expandTilts(bands: Band[]): Band[] {
+export function expandTilts<B extends Band>(bands: B[]): Band[] {
   const out: Band[] = [];
   for (const b of bands) {
-    if (b.kind === "Tilt") {
-      out.push({ kind: "LowShelf", freq_hz: b.freq_hz, gain_db: -b.gain_db / 2, q: b.q });
-      out.push({ kind: "HighShelf", freq_hz: b.freq_hz, gain_db: b.gain_db / 2, q: b.q });
-    } else {
-      out.push(b);
+    if (b.kind === "Tilt") out.push(...tiltSections(b.freq_hz, b.gain_db));
+    else out.push(b);
+  }
+  return out;
+}
+
+/** The band is cut at the pivot and every {@link TILT_SPACING_OCTAVES} outward; each step gets one
+ *  shelf at its middle worth the slope across it. The outermost steps are clipped by the band
+ *  edges, and their gain with them, so the shelves move continuously as the pivot is dragged. */
+function tiltSections(pivotHz: number, slope: number): Band[] {
+  const lo = Math.log2(TILT_LO_HZ);
+  const hi = Math.log2(TILT_HI_HZ);
+  const p = Math.min(hi, Math.max(lo, Math.log2(pivotHz)));
+  const out: Band[] = [];
+  for (const [dir, kind] of [
+    [-1, "LowShelf"],
+    [1, "HighShelf"],
+  ] as const) {
+    for (let k = 0; ; k++) {
+      const near = p + dir * k * TILT_SPACING_OCTAVES;
+      const far = Math.min(hi, Math.max(lo, p + dir * (k + 1) * TILT_SPACING_OCTAVES));
+      const width = (far - near) * dir;
+      if (width <= 1e-9) break;
+      out.push({ kind, freq_hz: 2 ** ((near + far) / 2), gain_db: dir * slope * width, q: TILT_SECTION_Q });
     }
   }
   return out;

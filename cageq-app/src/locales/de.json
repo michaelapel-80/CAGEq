@@ -128,6 +128,8 @@
     "slopeTitle": "{{slope}} dB pro Oktave unterhalb der Eckfrequenz",
     "butterworth": "BW",
     "butterworthTitle": "Butterworth: maximal flach, ohne Resonanz, -3 dB an der Eckfrequenz bei jeder Steilheit. Ein Q gibt es hier nicht.",
+    "slopeLbl": "Steigung",
+    "tiltTitle": "Tilt: dreht den gesamten Frequenzgang um den Drehpunkt, mit konstanter Steigung von 20 Hz bis 20 kHz, außerhalb flach. Ein Q gibt es hier nicht; der Regler stellt die Steigung in dB pro Oktave ein.",
     "removeTitle": "Dieses Band entfernen",
     "removeAria": "{{name}} entfernen",
     "fixedTitle": "{{macro}}-Macro – immer verfügbar, nicht entfernbar",
