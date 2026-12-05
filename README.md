@@ -119,8 +119,13 @@ A few things about the oscilloscope specifically:
   on a CRT at a slow sweep, so it shows the dynamics of a whole phrase in the same look as the
   triggered trace.
 
-![The oscilloscope (with trigger/mix controls) and stereo vectorscope side by side, both rendered
-with the CRT-phosphor persistence trail.](docs/Scope.png)
+<img src="docs/Scope.png" width="689" alt="The triggered oscilloscope (with trigger/mix controls)
+and stereo vectorscope side by side, both rendered with the CRT-phosphor persistence trail.">
+
+<img src="docs/Scope_roll.png" width="689" alt="The oscilloscope in Roll mode: several seconds of
+music scrolling right to left, each transient a spike above the sustained band.">
+
+*Triggered (top) and Roll (bottom).*
 
 A few things about the spectrum analyzer specifically:
 
