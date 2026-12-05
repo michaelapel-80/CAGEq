@@ -237,9 +237,24 @@ export class RollScope {
   }
 
   /** Write the open column as it stands, so the head shows the newest audio before its column is
-   *  complete. Once a frame, before drawing. */
+   *  complete. Once a frame, before drawing.
+   *
+   *  Also empties the next column's slot: when the newest sample ends a column, `head()` already
+   *  points into the next one, which the shader draws as the newest (FS_COLS), but which has no
+   *  sample yet — its slot still holds the column a whole ring earlier, audio from the far side
+   *  of the screen, and that showed as a flicker at the right edge. That old column is past
+   *  `valid()`, so clearing it costs nothing on screen. */
   flushHead() {
-    if (this.g && this.col >= 0) this.writeColumn(this.col, true);
+    if (!this.g || this.col < 0) return;
+    this.writeColumn(this.col, true);
+    const H = this.g.H;
+    const next = (this.col + 1) % this.ringCols;
+    const base = next * H;
+    let stale = false;
+    for (let y = 0; y < H && !stale; y++) stale = this.data[base + y] !== 0;
+    if (!stale) return;
+    this.data.fill(0, base, base + H);
+    if (!this.allDirty) this.dirty.add(next);
   }
 
   /** The slots to upload since the last call — `null` for all of them. */

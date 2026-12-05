@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ScrubNumber } from "./ScrubNumber";
 
 // Mirrors `cageq_monitor::signal::Signal`'s `#[serde(tag = "kind")]` JSON shape exactly — see
@@ -104,7 +105,18 @@ export function ToneWindow() {
     // Belt-and-suspenders: the backend also force-stops on window-destroy (it can't rely on this
     // running — see src-tauri's `on_window_event` doc) but this catches a plain in-app close too.
     return () => {
-      void invoke("stop_test_signal").catch(() => {});
+      void invoke("stop_test_signal", { owner: "generator" }).catch(() => {});
+    };
+  }, []);
+
+  // The one test-signal slot is shared with the main window (its tunable tone and self-test):
+  // when either takes it, this window's signal is gone, so it no longer shows as playing.
+  useEffect(() => {
+    const un = listen<string | null>("test-signal-owner", (e) => {
+      if (e.payload !== "generator") setPlaying(false);
+    });
+    return () => {
+      void un.then((f) => f());
     };
   }, []);
 
@@ -160,7 +172,7 @@ export function ToneWindow() {
   async function stop() {
     setPlaying(false);
     try {
-      await invoke("stop_test_signal");
+      await invoke("stop_test_signal", { owner: "generator" });
     } catch (e) {
       setError(String(e));
     }

@@ -1644,8 +1644,11 @@ function App() {
   }, [commitToken]);
   // Switching the editable slot swaps the whole document — start its history fresh (covers both
   // switchSlot and copySlot, which both change activeSlot). Runs on mount too (harmless: empty).
+  // The tone's band link goes too: its index would point at whatever band the new document has
+  // there (stage-tab switches unlink the same way, above).
   useEffect(() => {
     resetHistory();
+    unlinkTone();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSlot]);
 
@@ -1919,6 +1922,7 @@ function App() {
     let switched = false; // true while the applied config is temporarily forced to Dry
     try {
       setError("");
+      tone.setLocked(true); // no tone may replace the noise mid-capture
       await invoke("start_test_signal", { device: deviceId || null });
       tone.replaced(); // the one test-signal slot now holds the self-test's noise
       // 1) measure the current correction, 2) bypass to Dry and measure the reference, 3) restore.
@@ -1958,7 +1962,8 @@ function App() {
       setSelfTest(null);
     } finally {
       if (switched) await invoke("activate_slot", { slot: originalSlot }).catch(() => {}); // never leave Dry applied
-      await invoke("stop_test_signal").catch(() => {});
+      await invoke("stop_test_signal", { owner: "self_test" }).catch(() => {});
+      tone.setLocked(false);
     }
   }
 
@@ -2080,7 +2085,7 @@ function App() {
   // pressed again, stop the tone.
   const toggleToneLink = (idx: number) => {
     const band = stages[activeStage].bands[idx];
-    if (!band) return;
+    if (!band || tone.get().locked) return;
     const cur = toneLinkRef.current;
     if (tone.get().on && cur && cur.stage === activeStage && cur.idx === idx) {
       tone.stop();
@@ -3680,6 +3685,7 @@ function App() {
                           onAdd={addFilter}
                           allowHighPass={!highPassInSlot}
                           allowTilt={!tiltInStage(activeStage)}
+                          sectionsLeft={MAX_BANDS - totalBandsUsed}
                           addDisabled={atMaxBands()}
                           addDisabledTitle={tr("errors.tooManyBands", { max: MAX_BANDS })}
                           onRemove={removeFilter}

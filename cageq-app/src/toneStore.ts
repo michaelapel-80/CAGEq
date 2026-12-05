@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 /**
  * The tunable tone (`cageq_monitor::tunable` on the Rust side): a sine or a narrow band of noise
@@ -23,6 +24,8 @@ export type ToneState = {
   levelDb: number;
   /** A narrow band of noise rather than a sine. */
   noise: boolean;
+  /** Not startable: the self-test is measuring (`setLocked`). */
+  locked: boolean;
 };
 
 /** Level range (dBFS). The ceiling matches the backend's own cap (`TUNABLE_TONE_MAX_DBFS`). */
@@ -60,7 +63,7 @@ function readLevel(): number {
 const clampLevel = (db: number) => Math.min(TONE_LEVEL_MAX, Math.max(TONE_LEVEL_MIN, db));
 const clampHz = (hz: number) => Math.min(TONE_HZ_MAX, Math.max(TONE_HZ_MIN, hz));
 
-let state: ToneState = { on: false, hz: 1000, levelDb: readLevel(), noise: readNoise() };
+let state: ToneState = { on: false, hz: 1000, levelDb: readLevel(), noise: readNoise(), locked: false };
 let device: string | null = null;
 const listeners = new Set<() => void>();
 
@@ -78,6 +81,7 @@ export const tone = {
 
   /** Start on `dev` (the app's selected output; null = the default endpoint), at `hz` if given. */
   start(dev: string | null, hz?: number) {
+    if (state.locked) return;
     device = dev;
     const f = clampHz(hz ?? state.hz);
     set({ on: true, hz: f });
@@ -90,13 +94,20 @@ export const tone = {
   stop() {
     if (!state.on) return;
     set({ on: false });
-    invoke("stop_test_signal").catch(() => {});
+    invoke("stop_test_signal", { owner: "tone" }).catch(() => {});
   },
 
-  /** Something else took the one test-signal slot (the self-test's noise): the tone is gone
-   *  without a stop of its own. */
+  /** Something else took the one test-signal slot (the self-test's noise, the generator window):
+   *  the tone is gone without a stop of its own. The backend says so for every change of owner
+   *  (see the listener below); the self-test also calls it directly. */
   replaced() {
     if (state.on) set({ on: false });
+  },
+
+  /** Keep the tone from starting (the self-test is measuring: a tone would replace its noise
+   *  mid-capture and spoil the verdict). */
+  setLocked(locked: boolean) {
+    if (locked !== state.locked) set({ locked });
   },
 
   /** The output changed: a playing tone moves with it. */
@@ -139,6 +150,15 @@ export const tone = {
     if (state.on) invoke("set_tunable_tone_wave", { noise }).catch(() => {});
   },
 };
+
+// The slot's owner, from the backend (`TEST_SIGNAL_OWNER_EVENT`): anything but the tone means the
+// tone is no longer playing, whoever took it — the generator window included, which this window
+// can't otherwise see.
+listen<string | null>("test-signal-owner", (e) => {
+  if (e.payload !== "tone") tone.replaced();
+}).catch(() => {
+  /* not in a Tauri window */
+});
 
 export function useTone(): ToneState {
   return useSyncExternalStore(tone.subscribe, tone.get);

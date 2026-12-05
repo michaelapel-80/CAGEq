@@ -101,6 +101,8 @@ export const TILT_SPACING_OCTAVES = 2;
 /** Every ladder shelf's Q: an RBJ shelf at 0.5 has a double real pole and zero — two coincident
  *  first-order sections, the building block of a constant-slope ladder. */
 export const TILT_SECTION_Q = 0.5;
+/** The highest a ladder shelf sits (Hz): `cageq_backend::TILT_SHELF_MAX_HZ`, whose doc says why. */
+export const TILT_SHELF_MAX_HZ = 19000;
 /** The most shelves one tilt ever expands to, wherever its pivot sits. */
 export const TILT_MAX_SECTIONS = 6;
 /** The slope limit, ±dB/oct. */
@@ -128,6 +130,8 @@ export function expandTilts<B extends Band>(bands: B[]): Band[] {
  *  shelf at its middle worth the slope across it. The outermost steps are clipped by the band
  *  edges, and their gain with them, so the shelves move continuously as the pivot is dragged. */
 function tiltSections(pivotHz: number, slope: number): Band[] {
+  // Not a frequency (a damaged preset): no tilt, rather than a loop that never ends on NaN.
+  if (!(Number.isFinite(pivotHz) && pivotHz > 0)) return [];
   const lo = Math.log2(TILT_LO_HZ);
   const hi = Math.log2(TILT_HI_HZ);
   const p = Math.min(hi, Math.max(lo, Math.log2(pivotHz)));
@@ -140,8 +144,8 @@ function tiltSections(pivotHz: number, slope: number): Band[] {
       const near = p + dir * k * TILT_SPACING_OCTAVES;
       const far = Math.min(hi, Math.max(lo, p + dir * (k + 1) * TILT_SPACING_OCTAVES));
       const width = (far - near) * dir;
-      if (width <= 1e-9) break;
-      out.push({ kind, freq_hz: 2 ** ((near + far) / 2), gain_db: dir * slope * width, q: TILT_SECTION_Q });
+      if (!(width > 1e-9) || k >= TILT_MAX_SECTIONS) break;
+      out.push({ kind, freq_hz: Math.min(TILT_SHELF_MAX_HZ, 2 ** ((near + far) / 2)), gain_db: dir * slope * width, q: TILT_SECTION_Q });
     }
   }
   return out;

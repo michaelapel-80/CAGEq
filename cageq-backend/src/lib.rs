@@ -93,6 +93,12 @@ pub const TILT_SPACING_OCTAVES: f64 = 2.0;
 /// coincident first-order shelves — the ladder of alternating real poles and zeros that any
 /// constant-slope IIR filter is, written as lines EqAPO already understands.
 pub const TILT_SECTION_Q: f64 = 0.5;
+/// The highest a tilt's shelf sits, Hz. A step clipped to a sliver by [`TILT_HI_HZ`] would put
+/// its shelf at the sliver's middle, up to 20 kHz — above the APO's 0.45·fs gate at 44.1 kHz
+/// (19.845 kHz), which refuses the whole correction for one band. Such a shelf carries a tenth of
+/// a dB at most; moved down to here it does the same, and the cap is continuous in the pivot, so
+/// a pivot drag still never steps.
+pub const TILT_SHELF_MAX_HZ: f64 = 19_000.0;
 /// The most sections one tilt expands to: the 10 octaves of [`TILT_LO_HZ`]..[`TILT_HI_HZ`] in
 /// [`TILT_SPACING_OCTAVES`] steps, plus one for the pivot splitting a step. The slot budget the
 /// APO's `MAX_BANDS` has to leave per tilt.
@@ -134,6 +140,11 @@ pub fn expand_tilts(filters: &[Filter]) -> Vec<Filter> {
 /// A tilt's shelves (see [`expand_tilts`]): low shelves outward below the pivot, then high
 /// shelves outward above it.
 fn tilt_sections(pivot_hz: f64, slope: f64) -> Vec<Filter> {
+    // A pivot that isn't a frequency (a damaged preset) is no tilt; clamp passes NaN through,
+    // and the loop below would never end on it.
+    if !(pivot_hz.is_finite() && pivot_hz > 0.0) {
+        return Vec::new();
+    }
     let (lo, hi) = (TILT_LO_HZ.log2(), TILT_HI_HZ.log2());
     let p = pivot_hz.log2().clamp(lo, hi);
     let mut out = Vec::with_capacity(TILT_MAX_SECTIONS);
@@ -144,10 +155,11 @@ fn tilt_sections(pivot_hz: f64, slope: f64) -> Vec<Filter> {
             let near = p + dir * k * TILT_SPACING_OCTAVES;
             let far = (p + dir * (k + 1.0) * TILT_SPACING_OCTAVES).clamp(lo, hi);
             let width = (far - near) * dir;
-            if width <= 1e-9 {
+            if !(width > 1e-9) || k >= TILT_MAX_SECTIONS as f64 {
                 break;
             }
-            out.push(Filter { kind, freq_hz: 2f64.powf((near + far) / 2.0), gain_db: dir * slope * width, q: TILT_SECTION_Q });
+            let freq_hz = 2f64.powf((near + far) / 2.0).min(TILT_SHELF_MAX_HZ);
+            out.push(Filter { kind, freq_hz, gain_db: dir * slope * width, q: TILT_SECTION_Q });
             k += 1.0;
         }
     }
@@ -521,6 +533,27 @@ mod tests {
         }
     }
 
+    /// No shelf may land above what the APO accepts at 44.1 kHz (0.45·fs): a step clipped to a
+    /// sliver by the band's top edge once put one at up to 20 kHz, refusing the whole correction.
+    #[test]
+    fn no_tilt_shelf_sits_above_the_apos_limit_at_44k1() {
+        let mut hz = TILT_LO_HZ;
+        while hz <= TILT_HI_HZ {
+            for f in expand_tilts(&[Filter { kind: FilterType::Tilt, freq_hz: hz, gain_db: 3.0, q: 0.0 }]) {
+                assert!(f.freq_hz <= TILT_SHELF_MAX_HZ && f.freq_hz < 0.45 * 44_100.0, "{} Hz shelf at a {hz} Hz pivot", f.freq_hz);
+            }
+            hz *= 1.001;
+        }
+    }
+
+    /// A pivot that isn't a frequency (a damaged preset) is no tilt — and above all doesn't hang.
+    #[test]
+    fn a_tilt_with_a_pivot_that_is_not_a_frequency_is_flat() {
+        for hz in [f64::NAN, -1000.0, 0.0, f64::INFINITY] {
+            assert!(expand_tilts(&[Filter { kind: FilterType::Tilt, freq_hz: hz, gain_db: 2.0, q: 0.0 }]).is_empty(), "{hz}");
+        }
+    }
+
     /// Dragging the pivot moves every shelf a little, never a lot: the step cut short by the
     /// band's edge shrinks its shelf to nothing before the shelf goes, and a new one comes in
     /// from nothing. Compared section by section from the pivot outward, plus any extra one.
@@ -528,7 +561,7 @@ mod tests {
     fn a_pivot_drag_changes_the_shelves_continuously() {
         let at = |hz: f64| expand_tilts(&[Filter { kind: FilterType::Tilt, freq_hz: hz, gain_db: 2.0, q: 0.0 }]);
         let mut hz = 25.0;
-        while hz < 18_000.0 {
+        while hz < TILT_HI_HZ {
             let (a, b) = (at(hz), at(hz * 1.001));
             for kind in [FilterType::LowShelf, FilterType::HighShelf] {
                 let a: Vec<_> = a.iter().filter(|f| f.kind == kind).collect();

@@ -41,13 +41,14 @@ function BumpGlyph({ sign }: { sign: 1 | -1 }) {
  *  playing across a view switch (only the probe line needs a frequency axis to draw on). */
 export function ToneToggle({ device }: { device: string | null }) {
   const { t } = useTranslation();
-  const { on } = useTone();
+  const { on, locked } = useTone();
   return (
     <div className="chart-view" style={{ margin: 0 }}>
       <button
         type="button"
         className={on ? "on tone-on" : ""}
         aria-pressed={on}
+        disabled={locked && !on}
         title={t("tone.toggleTitle")}
         onClick={() => (on ? tone.stop() : tone.start(device))}
       >
@@ -179,7 +180,10 @@ export function ToneProbe({
             onDetach();
             tone.retune(v);
           }}
-          onCommit={(v) => tone.retune(v)}
+          onCommit={(v) => {
+            onDetach();
+            tone.retune(v);
+          }}
         />
         <ScrubNumber
           className="tp-num tp-level"

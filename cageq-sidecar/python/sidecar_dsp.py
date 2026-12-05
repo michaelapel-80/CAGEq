@@ -300,11 +300,15 @@ TILT_LO_HZ = 20.0
 TILT_HI_HZ = 20000.0
 TILT_SPACING_OCTAVES = 2.0
 TILT_SECTION_Q = 0.5
+TILT_SHELF_MAX_HZ = 19000.0  # see cageq_backend::TILT_SHELF_MAX_HZ
+TILT_MAX_SECTIONS = 6
 
 
 def _tilt_sections(pivot_hz, slope):
     """A tilt's shelves as (kind, fc, gain, q): low shelves outward below the pivot, then high
     shelves outward above it, each the slope times its step's width (octaves)."""
+    if not (math.isfinite(pivot_hz) and pivot_hz > 0):
+        return []  # not a frequency: no tilt
     lo, hi = math.log2(TILT_LO_HZ), math.log2(TILT_HI_HZ)
     p = min(max(math.log2(pivot_hz), lo), hi)
     out = []
@@ -314,9 +318,9 @@ def _tilt_sections(pivot_hz, slope):
             near = p + direction * k * TILT_SPACING_OCTAVES
             far = min(max(p + direction * (k + 1) * TILT_SPACING_OCTAVES, lo), hi)
             width = (far - near) * direction
-            if width <= 1e-9:
+            if not width > 1e-9 or k >= TILT_MAX_SECTIONS:
                 break
-            out.append((kind, 2.0 ** ((near + far) / 2.0), direction * slope * width, TILT_SECTION_Q))
+            out.append((kind, min(2.0 ** ((near + far) / 2.0), TILT_SHELF_MAX_HZ), direction * slope * width, TILT_SECTION_Q))
             k += 1
     return out
 

@@ -57,8 +57,65 @@ struct MonitorState(std::sync::Mutex<Option<(String, cageq_monitor::Monitor)>>);
 /// tone-generator window's output (`start_test_generator`, any waveform) — so start/stop can
 /// replace or end it. One slot on purpose: only one thing should ever be rendering to an output
 /// at once, so starting either kind stops whatever the other left playing.
+///
+/// The slot remembers who filled it, and every change of owner goes out as
+/// [`TEST_SIGNAL_OWNER_EVENT`] to every window: the three users live in two windows that otherwise
+/// can't see each other take the slot (the tunable tone and the self-test in the main window, the
+/// generator in its own). A stop names its owner too, so one user's stop — a window closing, a
+/// toggle going off — can't silence another's signal.
 #[derive(Default)]
-struct TestSignalState(std::sync::Mutex<Option<cageq_monitor::TestSignal>>);
+struct TestSignalState(std::sync::Mutex<Option<(SignalOwner, cageq_monitor::TestSignal)>>);
+
+/// Who holds the test-signal slot (see [`TestSignalState`]); the event's payload, as a string.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SignalOwner {
+    SelfTest,
+    Generator,
+    Tone,
+}
+
+/// Emitted with the slot's new owner (`"self_test"`, `"generator"`, `"tone"`, or `null` when it
+/// empties) whenever that changes.
+const TEST_SIGNAL_OWNER_EVENT: &str = "test-signal-owner";
+
+impl TestSignalState {
+    /// Stop whatever is playing and start `start`'s signal in its place, for `owner`.
+    fn replace(
+        &self,
+        app: &tauri::AppHandle,
+        owner: SignalOwner,
+        start: impl FnOnce() -> Result<cageq_monitor::TestSignal, String>,
+    ) -> Result<(), String> {
+        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
+        if let Some((_, existing)) = guard.take() {
+            existing.stop_detached(); // see stop_test_signal
+        }
+        let started = start();
+        let ok = started.is_ok();
+        let result = started.map(|signal| *guard = Some((owner, signal)));
+        announce_owner(app, ok.then_some(owner));
+        result
+    }
+
+    /// Stop the signal if `owner` holds the slot (any signal for `None`). Returns whether it did.
+    fn stop(&self, app: &tauri::AppHandle, owner: Option<SignalOwner>) -> Result<bool, String> {
+        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
+        if !matches!(guard.as_ref(), Some((held, _)) if owner.map_or(true, |o| o == *held)) {
+            return Ok(false);
+        }
+        if let Some((_, existing)) = guard.take() {
+            existing.stop_detached(); // see stop_test_signal
+        }
+        announce_owner(app, None);
+        Ok(true)
+    }
+}
+
+fn announce_owner(app: &tauri::AppHandle, owner: Option<SignalOwner>) {
+    use tauri::Emitter;
+    let _ = app.emit(TEST_SIGNAL_OWNER_EVENT, owner);
+}
 
 /// Number of open vectorscope views (inline chart view + the pop-out window). The loopback only
 /// accumulates/emits the heavier `scope` stream while this is > 0. Shared into the monitor so it
@@ -1093,13 +1150,8 @@ fn stop_monitor(session: String, state: State<MonitorState>) -> Result<(), Strin
 /// spectrum shape against the applied EQ curve to prove corrections reach the output. Replaces any
 /// test signal already playing.
 #[tauri::command]
-fn start_test_signal(device: Option<String>, state: State<TestSignalState>) -> Result<(), String> {
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(existing) = guard.take() {
-        existing.stop_detached(); // see stop_test_signal
-    }
-    *guard = Some(cageq_monitor::TestSignal::start(device)?);
-    Ok(())
+fn start_test_signal(device: Option<String>, app: tauri::AppHandle, state: State<TestSignalState>) -> Result<(), String> {
+    state.replace(&app, SignalOwner::SelfTest, || cageq_monitor::TestSignal::start(device))
 }
 
 /// What the tone-generator window (`cageq-app/src/ToneWindow.tsx`) asks for. Not trusted as-is —
@@ -1122,7 +1174,7 @@ struct GeneratorRequest {
 /// whatever's already playing there — including the Self-test signal, since both share one
 /// `TestSignalState` slot (correct: only one thing should ever be rendering to an output at once).
 #[tauri::command]
-fn start_test_generator(req: GeneratorRequest, state: State<TestSignalState>) -> Result<(), String> {
+fn start_test_generator(req: GeneratorRequest, app: tauri::AppHandle, state: State<TestSignalState>) -> Result<(), String> {
     use cageq_monitor::signal::{GeneratorParams, ISP16_MAX_OVER_DB, ISP_MAX_OVER_DB, SAFE_PLAYBACK_CEILING_DBFS, Signal};
 
     // Mostly mirrors testtone.rs's own policy (file header doc there): Isp always requires
@@ -1192,12 +1244,7 @@ fn start_test_generator(req: GeneratorRequest, state: State<TestSignalState>) ->
         sample_ceil,
     };
 
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(existing) = guard.take() {
-        existing.stop_detached(); // see stop_test_signal
-    }
-    *guard = Some(cageq_monitor::TestSignal::start_generator(req.device, params)?);
-    Ok(())
+    state.replace(&app, SignalOwner::Generator, || cageq_monitor::TestSignal::start_generator(req.device, params))
 }
 
 /// The tunable tone's level ceiling and floor (dBFS). The ceiling is the generator window's safe
@@ -1227,14 +1274,12 @@ fn start_tunable_tone(
     hz: f64,
     level_dbfs: f32,
     noise: bool,
+    app: tauri::AppHandle,
     state: State<TestSignalState>,
 ) -> Result<(), String> {
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(existing) = guard.take() {
-        existing.stop_detached(); // see stop_test_signal
-    }
-    *guard = Some(cageq_monitor::TestSignal::start_tunable(device, hz, tunable_tone_gain(level_dbfs), tunable_tone_wave(noise))?);
-    Ok(())
+    state.replace(&app, SignalOwner::Tone, || {
+        cageq_monitor::TestSignal::start_tunable(device, hz, tunable_tone_gain(level_dbfs), tunable_tone_wave(noise))
+    })
 }
 
 /// Move the playing tunable tone to `hz`. `at_ms` is when the UI saw the pointer there, on the UI's
@@ -1244,7 +1289,7 @@ fn start_tunable_tone(
 #[tauri::command]
 fn retune_tunable_tone(at_ms: f64, hz: f64, state: State<TestSignalState>) -> Result<(), String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
+    if let Some(tone) = guard.as_ref().and_then(|(_, s)| s.tone()) {
         tone.retune(at_ms, hz);
     }
     Ok(())
@@ -1255,7 +1300,7 @@ fn retune_tunable_tone(at_ms: f64, hz: f64, state: State<TestSignalState>) -> Re
 #[tauri::command]
 fn set_tunable_tone_level(level_dbfs: f32, state: State<TestSignalState>) -> Result<(), String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
+    if let Some(tone) = guard.as_ref().and_then(|(_, s)| s.tone()) {
         tone.set_gain(tunable_tone_gain(level_dbfs));
     }
     Ok(())
@@ -1266,13 +1311,14 @@ fn set_tunable_tone_level(level_dbfs: f32, state: State<TestSignalState>) -> Res
 #[tauri::command]
 fn set_tunable_tone_wave(noise: bool, state: State<TestSignalState>) -> Result<(), String> {
     let guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(tone) = guard.as_ref().and_then(|s| s.tone()) {
+    if let Some(tone) = guard.as_ref().and_then(|(_, s)| s.tone()) {
         tone.set_wave(tunable_tone_wave(noise));
     }
     Ok(())
 }
 
-/// Stop the self-test signal (idempotent — no-op if nothing is playing).
+/// Stop the test signal if `owner` holds the slot (any, if `None`); a no-op otherwise, and if
+/// nothing is playing.
 ///
 /// Without waiting for it (`stop_detached`): a plain command runs on the thread every window's
 /// IPC goes through, and waiting out the signal's fade and drain there froze every instrument for
@@ -1281,12 +1327,8 @@ fn set_tunable_tone_wave(noise: bool, state: State<TestSignalState>) -> Result<(
 /// in the order they're sent, and taking the signal out of the slot is all that has to happen in
 /// that order.
 #[tauri::command]
-fn stop_test_signal(state: State<TestSignalState>) -> Result<(), String> {
-    let mut guard = state.0.lock().map_err(|e| e.to_string())?;
-    if let Some(existing) = guard.take() {
-        existing.stop_detached();
-    }
-    Ok(())
+fn stop_test_signal(owner: Option<SignalOwner>, app: tauri::AppHandle, state: State<TestSignalState>) -> Result<(), String> {
+    state.stop(&app, owner).map(|_| ())
 }
 
 /// Open the modern Windows Sound settings for the selected output, so the user can change its
@@ -1928,13 +1970,10 @@ pub fn run() {
                 // Backend-side guarantee that closing the tone-generator window always stops
                 // playback, independent of whether that window's own React cleanup gets to run
                 // (per the comment above, it may not) — the frontend's own stop-on-close is a
-                // nicety, this is the actual safety net.
+                // nicety, this is the actual safety net. Only the generator's own signal: if the
+                // main window's tone or self-test has taken the slot since, that one plays on.
                 if window.label() == "tone" {
-                    if let Ok(mut guard) = window.state::<TestSignalState>().0.lock() {
-                        if let Some(existing) = guard.take() {
-                            existing.stop_detached(); // see stop_test_signal
-                        }
-                    }
+                    let _ = window.state::<TestSignalState>().stop(window.app_handle(), Some(SignalOwner::Generator));
                 }
             }
         })

@@ -1,6 +1,6 @@
 import { useEffect, useRef, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
-import { Band, FilterKind, HP_DEFAULT, HP_SLOPES, TILT_MAX_SLOPE } from "./biquad";
+import { Band, expandTilts, FilterKind, HP_DEFAULT, HP_SLOPES, TILT_MAX_SLOPE } from "./biquad";
 import { fcHue, logNorm } from "./fcColor";
 import { ScrubNumber } from "./ScrubNumber";
 
@@ -77,6 +77,10 @@ export type ToneGridProps = {
   /** Whether the kind cycle may offer Tilt — false while this stage already has one (App.tsx
    *  allows one per stage: each costs up to six biquads). Defaults to true. */
   allowTilt?: boolean;
+  /** Biquads still free under the APO's limit (App.tsx's MAX_BANDS less what's applied): a kind
+   *  cycle into Tilt, or switching a band back on, is only offered if its sections fit. Absent →
+   *  unlimited. */
+  sectionsLeft?: number;
 };
 
 const KINDS: FilterKind[] = ["Peaking", "LowShelf", "HighShelf", "Tilt", "HighPass"];
@@ -168,6 +172,7 @@ export function ToneGrid({
   onTone,
   allowHighPass = true,
   allowTilt = true,
+  sectionsLeft = Infinity,
   onInput,
   onCommit,
   onAdd,
@@ -207,8 +212,14 @@ export function ToneGrid({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusNonce]);
 
+  // The biquads a band costs once applied (a tilt is a ladder of up to six; see biquad.ts).
+  const sections = (f: Band) => expandTilts([f]).length;
   const cycleKind = (i: number, kind: FilterKind) => {
-    const offered = (k: FilterKind) => k === kind || ((k !== "HighPass" || allowHighPass) && (k !== "Tilt" || allowTilt));
+    // A disabled band costs nothing until it's switched back on (where the budget is checked).
+    const f = filters[i];
+    const on = f.enabled !== false;
+    const tiltFits = !on || sections({ ...f, kind: "Tilt", gain_db: 0, q: 0 }) - sections(f) <= sectionsLeft;
+    const offered = (k: FilterKind) => k === kind || ((k !== "HighPass" || allowHighPass) && (k !== "Tilt" || (allowTilt && tiltFits)));
     const kinds = KINDS.filter(offered);
     const next = kinds[(kinds.indexOf(kind) + 1) % kinds.length];
     // Entering a high-pass starts it where it protects without taking anything audible (a band
@@ -302,10 +313,10 @@ export function ToneGrid({
               <button
                 type="button"
                 className={`tg-enable${on ? " on" : ""}`}
-                disabled={disabled}
+                disabled={disabled || (!on && sections(f) > sectionsLeft)}
                 role="switch"
                 aria-checked={on}
-                title={on ? t("bands.bypass", { name }) : t("bands.enable", { name })}
+                title={on ? t("bands.bypass", { name }) : !on && sections(f) > sectionsLeft && addDisabledTitle ? addDisabledTitle : t("bands.enable", { name })}
                 aria-label={on ? t("bands.bypass", { name }) : t("bands.enable", { name })}
                 onClick={() => onCommit(i, { enabled: !on })}
               >
