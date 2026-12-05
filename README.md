@@ -56,7 +56,12 @@ risks digital clipping or jarring level jumps.
   overs, including when multiple filters stack in ways that look harmless individually.
 * **Custom filters for everyone, not just experts.** Set parametric bands by hand (graphical EQ,
   chart-drag, or precise numeric entry) if you want to; use curated or your own saved presets if
-  you don't.
+  you don't. Besides bells, shelves and a high-pass there's a true constant-slope tilt: a pivot
+  and a slope in dB per octave, straight from 20 Hz to 20 kHz.
+* **A tunable test tone for finding peaks and dips by ear.** A sine or a narrow band of noise
+  you sweep across the spectrum, heard through your correction, so a resonance in your
+  headphones stands out as the tone passes it. One click drops a narrow band right where the
+  tone is; a band's own T button puts the tone on it and keeps it there as you move the band.
 * **Auto-fit and hand-tuned filters stay separate but merge cleanly at runtime** — adjusting your
   own bands never loses or fights the underlying AutoEq correction.
 * **Optional warping-corrected filters** (with CAGEq's own audio engine): each band keeps the
@@ -82,12 +87,37 @@ comes out displaced and warped. Use Dry or a slot without one to watch it.
 The scopes share a CRT-phosphor-style persistence/bloom renderer — a trailing glow that decays at
 a real, tunable rate, closer to a real analog scope's look than a plain clear-and-redraw.
 
-* **Smooth on high-refresh displays.** New data arrives every ~16 ms, with a fresh spectrum every
-  ~43 ms, but the renderer runs at the display's own refresh rate. Each frame
-  advances the phosphor decay by the real time elapsed, and the spectrum traces glide toward each
-  new reading with a short time constant instead of jumping to it, so nothing sits still between
+* **Smooth on high-refresh displays.** Audio arrives in 10 ms windows, with a fresh spectrum
+  every ~43 ms, but the renderer runs at the display's own refresh rate, on the GPU. The scopes
+  play each window out against its own capture timestamp rather than drawing it whenever it
+  happens to arrive, so motion stays even through the usual delivery jitter. Each frame advances
+  the phosphor decay by the real time elapsed, and the spectrum traces glide toward each new
+  reading with a short time constant instead of jumping to it, so nothing sits still between
   updates. The renderer is optimized to hold a consistent frame time of 4.2 ms or less (one frame
   at 240 Hz), including keeping garbage-collection pauses from dropping frames.
+
+A few things about the oscilloscope specifically:
+
+* **A trigger that holds still on real music, not just test tones.** It triggers on a low-passed
+  copy of the signal (the Trigger filter, 120 Hz by default), so the bass line sets the timing
+  while the trace itself stays full-bandwidth. A raw zero crossing on a full mix jumps between
+  whichever harmonics happen to cross first.
+* **Zero-phase, so the lock doesn't drift with pitch.** An ordinary one-way low-pass delays the
+  edge it finds by a few milliseconds, more the lower the note, so the waveform slides under the
+  trigger point as a bass line moves. CAGEq runs the filter forward and then backward (a 2nd-order
+  Butterworth each way), which cancels that delay: on synthetic test signals every trigger lands
+  within about 0.1 ms of the true crossing.
+* **AC-coupled.** The trigger level follows the filtered signal's own 50 ms average instead of
+  sitting at zero, so content with a near-DC offset (oscilloscope music, for one) still crosses it.
+* **A new picture as fast as the audio allows.** Every new 10 ms of audio gets a fresh edge search,
+  and the trace redraws at the display's refresh rate. When the music only offers a new edge a
+  couple of dozen times a second (deep bass, a reverb tail), the trace glides from one picture to
+  the next (the Ease setting) instead of jumping. If no edge qualifies, it free-runs, as a
+  hardware scope's auto mode does.
+* **Roll mode for longer stretches.** With the trigger off, the trace scrolls right to left
+  across 0.5 to 10 s. Each pixel column is lit by how long the beam would dwell at each height, as
+  on a CRT at a slow sweep, so it shows the dynamics of a whole phrase in the same look as the
+  triggered trace.
 
 ![The oscilloscope (with trigger/mix controls) and stereo vectorscope side by side, both rendered
 with the CRT-phosphor persistence trail.](docs/Scope.png)
@@ -120,9 +150,11 @@ A few things about the spectrum analyzer specifically:
 ![The spectrum analyzer, with detected peaks marked and read out below the
 chart.](docs/SpectrumScope.png)
 
-The level meter (phosphor-beam rendered, like the scopes) carries true-peak (BS.1770 oversampled —
-catches inter-sample overs a plain sample-peak read misses) and true-RMS marks, and a full BS.1770
-loudness readout sits beside it — momentary, short-term, integrated, and loudness range (EBU Tech
+The level meter (phosphor-beam rendered, like the scopes) carries true-peak and true-RMS marks.
+The true peak comes from CAGEq's own 8x-oversampling detector, flat up to 20 kHz: it catches the
+inter-sample overs a plain sample-peak read misses, including near the top of the band, where
+BS.1770's example filter can read them up to 4 dB low at 44.1 kHz. A full BS.1770 loudness
+readout sits beside the meter — momentary, short-term, integrated, and loudness range (EBU Tech
 3342 LRA), plus a peak-max high-water mark, the cumulative ones (integrated, LRA, peak max)
 restartable on demand — making the auto-loudness compensation this app is built around actually
 visible rather than just trusted to work.
@@ -138,19 +170,10 @@ independent checks, not a single calculation anyone could get wrong.
 
 ## How it works
 
-```
-Frontend (React/TypeScript) ──Tauri commands──▶ Rust core ──biquad coefficients──┐
-                                                    │                            │
-                                            AutoEq's fitting                     │
-                                          algorithm, ported to                   │
-                                             Rust (SLSQP)                        │
-                                                    │                            │
-                              ┌─────────────────────┴──────┐                     │
-                              ▼                            ▼                     │
-             Equalizer APO (external, optional)        CAGEq's own APO ◀─────────┘
-            — click-free config-reload crossfade     — live coefficient ramping over a
-                                                       shared-memory control channel
-```
+![CAGEq's architecture: the React/TypeScript frontend talks to the native Rust core over Tauri
+commands and gets live audio data back; the core drives either Equalizer APO (through its config
+file) or CAGEq's own APO (coefficients over shared memory), both running inside the Windows audio
+engine, and captures the post-EQ output over WASAPI loopback for the instruments.](docs/architecture.svg)
 
 * **Why Rust, not Python:** CAGEq originally called out to a Python sidecar (NumPy/SciPy/AutoEq)
   over JSON-RPC for the fit itself, to reuse AutoEq's established fitting algorithm rather than

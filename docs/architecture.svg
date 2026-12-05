@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 600" width="1000" height="600" font-family="'Segoe UI', -apple-system, 'Helvetica Neue', Arial, sans-serif">
+  <title>CAGEq architecture: a React/TypeScript frontend in a Tauri shell, a native Rust core, and two interchangeable audio engines running inside the Windows audio engine</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8b98a3"/>
+    </marker>
+    <marker id="arrow-scope" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5fb4ff"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5b8def"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#f4b73f"/>
+    </marker>
+    <style>
+      .layer { fill: #1f262b; stroke: #36414a; stroke-width: 1.5; }
+      .layer-title { fill: #c9d3da; font-size: 13px; font-weight: 600; letter-spacing: 0.06em; }
+      .layer-sub { fill: #7d8a95; font-size: 12px; }
+      .chip { fill: #262f35; stroke: #3d4952; stroke-width: 1; }
+      .name { fill: #e8eef2; font-size: 14px; font-weight: 600; }
+      .what { fill: #9aa7b1; font-size: 12px; }
+      .crate { fill: #7f8c97; font-size: 11.5px; font-family: Consolas, 'SF Mono', ui-monospace, monospace; }
+      .flow { stroke: #8b98a3; stroke-width: 1.6; fill: none; }
+      .flow-label { fill: #9aa7b1; font-size: 12px; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="600" rx="16" fill="#161b1f"/>
+
+  <!-- Frontend -->
+  <rect class="layer" x="30" y="24" width="940" height="116" rx="12"/>
+  <text class="layer-title" x="50" y="50">FRONTEND</text>
+  <text class="layer-sub" x="140" y="50">React / TypeScript in WebView2, inside a Tauri shell</text>
+  <rect class="chip" x="50" y="64" width="290" height="58" rx="8"/>
+  <text class="name" x="66" y="88">Correction editor</text>
+  <text class="what" x="66" y="108">bands, presets, A / B / Dry, tunable tone</text>
+  <rect class="chip" x="355" y="64" width="290" height="58" rx="8"/>
+  <text class="name" x="371" y="88">Curves</text>
+  <text class="crate" x="371" y="108">cageq-biquad → WebAssembly</text>
+  <rect class="chip" x="660" y="64" width="290" height="58" rx="8"/>
+  <text class="name" x="676" y="88">Instruments</text>
+  <text class="what" x="676" y="108">scopes, spectrum, meter · WebGL phosphor</text>
+
+  <!-- Frontend <-> core -->
+  <path class="flow" d="M195,140 V182" marker-end="url(#arrow)"/>
+  <text class="flow-label" x="207" y="166">Tauri commands</text>
+  <path d="M805,182 V140" stroke="#5fb4ff" stroke-width="1.6" fill="none" marker-end="url(#arrow-scope)"/>
+  <text class="flow-label" x="817" y="166">live audio data</text>
+
+  <!-- Rust core -->
+  <rect class="layer" x="30" y="184" width="940" height="170" rx="12"/>
+  <text class="layer-title" x="50" y="210">RUST CORE</text>
+  <text class="layer-sub" x="146" y="210">native, no Python at runtime</text>
+  <rect class="chip" x="50" y="222" width="290" height="58" rx="8"/>
+  <text class="name" x="66" y="246">Fit</text>
+  <text class="what" x="96" y="246">AutoEq's algorithm, SLSQP</text>
+  <text class="crate" x="66" y="266">cageq-peq-solver · cageq-catalog</text>
+  <rect class="chip" x="355" y="222" width="290" height="58" rx="8"/>
+  <text class="name" x="371" y="246">Loudness match &amp; guards</text>
+  <text class="crate" x="371" y="266">cageq-core</text>
+  <rect class="chip" x="660" y="222" width="290" height="58" rx="8"/>
+  <text class="name" x="676" y="246">Filter design</text>
+  <text class="what" x="779" y="246">RBJ or warping-corrected</text>
+  <text class="crate" x="676" y="266">cageq-biquad</text>
+
+  <rect class="chip" x="50" y="288" width="290" height="58" rx="8"/>
+  <text class="name" x="66" y="312">Engine backends</text>
+  <text class="what" x="66" y="332">one per engine</text>
+  <text class="crate" x="200" y="332">cageq-backend</text>
+  <rect class="chip" x="355" y="288" width="290" height="58" rx="8"/>
+  <text class="name" x="371" y="312">Test signals</text>
+  <text class="what" x="371" y="332">self-test, generator, tunable tone</text>
+  <rect class="chip" x="660" y="288" width="290" height="58" rx="8" stroke="#2f5f86"/>
+  <text class="name" x="676" y="312">Capture &amp; analysis</text>
+  <text class="what" x="676" y="332">FFT · true peak · LUFS</text>
+  <text class="crate" x="840" y="332">cageq-monitor</text>
+
+  <!-- Windows audio engine -->
+  <rect class="layer" x="30" y="410" width="660" height="166" rx="12"/>
+  <text class="layer-title" x="50" y="434">WINDOWS AUDIO ENGINE</text>
+  <text class="layer-sub" x="670" y="434" text-anchor="end">audiodg.exe, all apps' audio</text>
+  <rect x="50" y="446" width="290" height="110" rx="8" fill="#1d2738" stroke="#5b8def" stroke-width="1.4"/>
+  <text class="name" x="66" y="472">Equalizer APO</text>
+  <text class="what" x="66" y="494">external, optional</text>
+  <text class="what" x="66" y="520">reloads its config file,</text>
+  <text class="what" x="66" y="538">crossfading old to new</text>
+  <rect x="355" y="446" width="315" height="110" rx="8" fill="#2c2618" stroke="#f4b73f" stroke-width="1.4"/>
+  <text class="name" x="371" y="472">CAGEq APO</text>
+  <text class="what" x="371" y="494">C++ COM shim + Rust DSP</text>
+  <text class="what" x="371" y="520">keeps filter state, ramps each change</text>
+  <text class="what" x="371" y="538">live: click-free A / B / Dry</text>
+  <text class="crate" x="530" y="472">cageq-apo</text>
+
+  <!-- Engine -> device, loopback -->
+  <path class="flow" d="M690,500 H758" marker-end="url(#arrow)"/>
+  <rect class="layer" x="760" y="446" width="210" height="110" rx="12"/>
+  <text class="name" x="780" y="478">Output device</text>
+  <text class="what" x="780" y="500">your headphones</text>
+  <path d="M900,446 V346" stroke="#5fb4ff" stroke-width="1.6" fill="none" stroke-dasharray="5 4" marker-end="url(#arrow-scope)"/>
+  <text class="flow-label" x="760" y="384">WASAPI loopback</text>
+  <text class="flow-label" x="760" y="401">(post-EQ)</text>
+  <!-- Core -> engines -->
+  <path d="M290,346 V444" stroke="#5b8def" stroke-width="1.6" fill="none" marker-end="url(#arrow-blue)"/>
+  <text class="flow-label" x="280" y="392" text-anchor="end">config file</text>
+  <path d="M320,346 V378 H400 V444" stroke="#f4b73f" stroke-width="1.6" fill="none" marker-end="url(#arrow-orange)"/>
+  <text class="flow-label" x="412" y="398">coefficients, shared memory</text>
+  <path class="flow" d="M625,346 V408" marker-end="url(#arrow)"/>
+  <text class="flow-label" x="637" y="383">plays out</text>
+</svg>
