@@ -240,9 +240,20 @@ engine, and captures the post-EQ output over WASAPI loopback for the instruments
   Equalizer APO remains fully supported for anyone who already uses it or wants its other
   features.
 
-Windows-only today (via Equalizer APO / a custom Windows Audio Processing Object), though the
-data model, DSP math, and most of the UI are platform-agnostic — a port would mean swapping the
-Windows-specific audio engine, not restructuring the rest.
+Windows-only, with no port planned. The fit, the catalogue, the filter maths and the data model
+are plain Rust and would carry over, but three things that make up most of the app would not:
+
+* **The audio engine.** Both backends live inside the Windows audio engine. Another platform
+  would need its own, on Linux most likely a PipeWire filter node, and it would need the same
+  state-keeping, ramped switching that makes A/B transparent, or there's no point.
+* **The instruments' capture.** The scopes, meter and spectrum read the post-EQ output over
+  WASAPI loopback and line up with what you hear by its timestamps.
+* **The webview.** Tauri runs on WebView2 (Chromium) on Windows, but on WebKitGTK on Linux and
+  WKWebView on macOS. The live audio reaches the page through WebView2 shared buffers, with no
+  message per update, and neither of the others has an equivalent. The message-based fallback
+  still in the code is the path that caused garbage-collector hitches and stalled during window
+  drags before the switch (see `shared_streams.rs`). The GPU-drawn instruments and the
+  oscilloscope's render worker have also been tuned and measured on Chromium only.
 
 Windows-on-Arm isn't natively built or tested, but should already work today via the Equalizer
 APO backend and its own ARM64 build: CAGEq there only ever writes Equalizer APO's config files
