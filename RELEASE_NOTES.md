@@ -1,5 +1,15 @@
-A fix for the new rolling oscilloscope: its brightness now stays the same at any frame rate.
-Everything from 0.22.0 is below.
+Smoother instruments: switching slots no longer makes the oscilloscope stutter.
+The notes for 0.22.1 and 0.22.0 are below.
+
+- **Faster:** the oscilloscope now draws on its own thread, so work elsewhere in the window (switching
+  slots, editing bands) can't hold up its frames. In Roll mode, where every dropped frame shows as a
+  jolt, slot switches used to cost a frame or two each; now they cost none.
+- **Faster:** the window's own panels are now drawn on the processor instead of the graphics card,
+  where redrawing them after a slot switch held up every instrument for up to 16 ms. This doesn't
+  measurably change CPU use.
+- **Faster:** a slot switch now updates the window once instead of three times.
+
+**0.22.1:** A fix for the new rolling oscilloscope: its brightness now stays the same at any frame rate.
 
 - **Fixed:** the oscilloscope's Roll mode was dimmer the lower the frame rate (a quarter as bright
   at 60 fps as at 240), and flickered when the frame rate didn't divide the display's refresh
