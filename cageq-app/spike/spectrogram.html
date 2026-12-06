@@ -1,0 +1,81 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>CAGEq spike — spectrogram: phosphor vs false colour</title>
+<!--
+  SPIKE — a measurement harness, not part of the app (see trail.html's header for how spike/ is
+  served and why it never ships). Open at /spike/spectrogram.html on the dev server.
+
+  QUESTION: would a spectrogram drawn the phosphor way (an intensity-modulated CRT raster through
+  the real phosphor.ts pipeline: TimeScope's Roll tone, bloom, overexposure) be as readable as a
+  conventional false-colour one (inferno), or is false colour clearly more useful?
+
+  Both panels show the same picture: the same FFT, the same dB mapping (floor/range). The phosphor
+  panel deposits each pixel's mapped level (x^drive) through `Phosphor.addColumns`, as Roll does;
+  the false-colour panel maps x through inferno and nothing else.
+
+  It MEASURES, not just shows: the read-back pixel colours, as CIELAB ΔE (≈2.3 is a just-noticeable
+  difference), between two levels 1/3/6 dB apart across the whole range ("ramp" — a synthetic
+  picture, every column one level), and between a tone and the same tone stepped 1/2/3/6 dB
+  ("steps" — through the real FFT, thin lines, so bloom and spot spread count).
+
+  VERDICT (2026-12-06, from running this):
+    • Bloom/haze must be off (or ~0.05) for a raster: they're tuned for a thin trace on black, and a
+      raster's large lit areas flood the dark gaps to white (a zero-signal row read 254 with bloom on).
+    • Roll's Glow (2) is ~20x too hot for a raster: a pixel gets a full deposit, not a dwell share. ~0.2-0.4.
+    • A calibrated drive (`__calibrate`: the read-back ramp's cumulative ΔE inverted — a z-axis
+      linearizer) is what makes phosphor competitive; with plain x^γ its ΔE bunches at the dark end.
+    • Clean tones (steps): calibrated phosphor gives ~55% of inferno's ΔE per step everywhere —
+      +3 dB 4.6-5.5 vs 8-10.7, +2 dB 3.2-3.7 vs 5.3-7, +1 dB 1.4-2.1 (below JND) vs 2.7-3.6.
+      Smallest visible step ≈ 1.4 dB vs ≈ 0.75 dB. Ramp path: 145-218 ΔE vs inferno's 281.
+    • Noise-like content (pink + resonance), the EQ-relevant case: contrast-to-noise ratio is the SAME
+      (3 kHz: +3 dB 1.17 vs 1.13, +6 dB 2.16 vs 2.09; 300 Hz +6 dB 1.82 vs 1.45). The FFT's own
+      bin-to-bin texture limits what shows, and the colour map scales texture and step alike.
+    • Music: the same structures read in both.
+    So false colour only wins on clean steady lines (finer absolute level steps). For music, the
+    phosphor raster is as informative. By eye (user): agreed, "not much in it"; bloom and haze off.
+    • Texture smoothing (`__texture()` on the pink scene): heavy overlap buys nothing (4 adjacent
+      columns, +26 ms: 4.2 → 3.6 dB spread at 300 Hz, 4096) because the columns are correlated.
+      Halving it takes ~a window length more (+103 ms → 1.7 dB), the same trade as a longer
+      window. Above ~1 kHz the log rows already average bins (1.5 dB at 10 kHz). → No smoothing stage.
+
+  Music scene: spike/clip.wav is a local-only file (excluded from git) — use the file picker.
+  Scripted sweeps: `__set({...})`, `__scene(name)`, `__calibrate()`, `__texture()` from the console.
+-->
+<style>
+  body { background: #161616; color: #ddd; font: 13px system-ui, sans-serif; margin: 12px; }
+  .row { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .panel { position: relative; }
+  .panel b { display: block; margin: 6px 0 3px; color: #aaa; font-weight: 500; }
+  canvas.tube { background: #000; border-radius: 6px; display: block; }
+  #controls { display: grid; grid-template-columns: auto 160px 52px; gap: 3px 8px; align-items: center; }
+  #controls output { font-variant-numeric: tabular-nums; color: #9bd; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td, th { padding: 2px 7px; text-align: right; border-bottom: 1px solid #333; }
+  th { color: #aaa; font-weight: 500; }
+  td.lo { color: #e66; } td.mid { color: #db6; } td.hi { color: #6c6; }
+  #status { color: #888; margin-left: 8px; }
+</style>
+<div class="row">
+  <div>
+    <div class="panel"><b>Phosphor (phosphor.ts, Roll's tone)</b><canvas id="phos" class="tube"></canvas></div>
+    <div class="panel"><b>False colour (inferno)</b><canvas id="fc" class="tube"></canvas></div>
+  </div>
+  <div>
+    <div style="margin: 6px 0 8px">
+      <select id="scene">
+        <option value="steps">Steps: tones stepped +1/+2/+3/+6 dB</option>
+        <option value="ramp">Ramp: every level, floor → top</option>
+        <option value="pink">Pink noise + resonances stepped +1/+2/+3/+6 dB</option>
+        <option value="decay">Sweep, then ringing decays</option>
+        <option value="music">Music (a file, or a local spike/clip.wav)</option>
+      </select>
+      <input type="file" id="file" accept="audio/*" style="width: 180px" />
+      <span id="status"></span>
+    </div>
+    <div id="controls"></div>
+    <h4 style="margin: 12px 0 4px">ΔE per level step, read back (JND ≈ 2.3)</h4>
+    <canvas id="chart" style="background: #0c0c0c; border-radius: 4px"></canvas>
+    <div id="table"></div>
+  </div>
+</div>
+<script type="module" src="./spectrogram.ts"></script>
