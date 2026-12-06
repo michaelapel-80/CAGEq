@@ -2,6 +2,7 @@ import { invoke, Channel } from "@tauri-apps/api/core";
 import type { SpectrumData } from "./EqChart";
 import type { ScopeData } from "./Vectorscope";
 import { ScopeClock, type ScopeReader } from "./scopeClock";
+import { forEachNew, readRecord, readScopeWindow, ringFromBuffer, skipToNow, type Ring } from "./ringRead";
 
 /**
  * Data plane, frontend side. The meter/spectrum/scope streams used to arrive as Tauri
@@ -78,38 +79,71 @@ document.addEventListener("visibilitychange", () => {
 // JSON and fetch a `Channel` costs (at 100 scope windows a second per webview, plus the meter and
 // spectrum, the renderer's GC fell behind with the scope pop-outs open). Each stream asks for its
 // ring when it's first used, and takes its `Channel` instead if the ring doesn't come.
-const RING_MAGIC = 0x42534743;
-const RING_VERSION = 1;
-const RING_HEADER_BYTES = 64;
-/** Updates short of a full lap the page reads back at most (see shared_streams.rs). */
-const RING_SLOT_MARGIN = 8;
 /** How long after asking the page waits for a ring before using the `Channel` instead, ms. */
 const RING_WAIT_MS = 2000;
 type RingKind = "scope" | "meter" | "spectrum";
-type Ring = { u32: Uint32Array; f32: Float32Array; f64: Float64Array; slots: number; slotBytes: number; read: number };
-type SharedBufferEvent = { additionalData?: { kind?: string }; getBuffer(): ArrayBuffer };
+type SharedBufferEvent = { additionalData?: { kind?: string; for?: string }; getBuffer(): ArrayBuffer };
 type WebViewBridge = { addEventListener(type: "sharedbufferreceived", fn: (e: SharedBufferEvent) => void): void };
 const rings: Partial<Record<RingKind, Ring>> = {};
 const ringArrived: Partial<Record<RingKind, () => void>> = {};
 let ringsListening = false;
+
+/** The page's one listener for the rings the backend posts: its own (`for` "page"), and those it
+ *  asked for on a render worker's behalf (`workerRing`), handed to whoever asked. */
+function listenForRings(bridge: WebViewBridge): void {
+  if (ringsListening) return;
+  ringsListening = true;
+  bridge.addEventListener("sharedbufferreceived", (e) => {
+    const k = e.additionalData?.kind as RingKind | undefined;
+    if (k !== "scope" && k !== "meter" && k !== "spectrum") return;
+    const target = e.additionalData?.for ?? "page";
+    if (target !== "page") {
+      workerRings.get(target)?.(e.getBuffer());
+      workerRings.delete(target);
+      return;
+    }
+    const ring = ringFromBuffer(e.getBuffer());
+    if (!ring) return console.warn(`[streams] unknown ${k} ring layout`);
+    rings[k] = ring;
+    ringArrived[k]?.();
+  });
+}
+
+// Rings asked for on behalf of a render worker, by the target name the backend tags them with.
+const workerRings = new Map<string, (buf: ArrayBuffer) => void>();
+let workerRingSeq = 0;
+
+/** Another view of `kind`'s ring, for a render worker to read on its own (transfer it there): the
+ *  backend posts the same shared buffer again, tagged for it. Null where there's no ring to be had
+ *  (no WebView2 bridge, too old a runtime) — the caller then draws on the page as before. */
+export function workerRing(kind: RingKind): Promise<ArrayBuffer | null> {
+  const bridge = (window as unknown as { chrome?: { webview?: WebViewBridge } }).chrome?.webview;
+  if (!bridge) return Promise.resolve(null);
+  listenForRings(bridge);
+  const target = `worker${++workerRingSeq}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      workerRings.delete(target);
+      resolve(null);
+    }, RING_WAIT_MS);
+    workerRings.set(target, (buf) => {
+      clearTimeout(timer);
+      resolve(buf);
+    });
+    invoke("subscribe_shared", { stream: kind, target }).catch(() => {
+      clearTimeout(timer);
+      workerRings.delete(target);
+      resolve(null);
+    });
+  });
+}
 
 /** Ask for `kind`'s ring: `onRing` when it arrives (also after a fallback — the backend stops the
  *  `Channel` for a webview with a ring), `onFallback` if it can't or doesn't within RING_WAIT_MS. */
 function requestRing(kind: RingKind, onRing: () => void, onFallback: (why: string) => void): void {
   const bridge = (window as unknown as { chrome?: { webview?: WebViewBridge } }).chrome?.webview;
   if (!bridge) return onFallback("no WebView2 bridge");
-  if (!ringsListening) {
-    ringsListening = true;
-    bridge.addEventListener("sharedbufferreceived", (e) => {
-      const k = e.additionalData?.kind as RingKind | undefined;
-      if (k !== "scope" && k !== "meter" && k !== "spectrum") return;
-      const buf = e.getBuffer();
-      const u32 = new Uint32Array(buf);
-      if (u32[0] !== RING_MAGIC || u32[1] !== RING_VERSION) return console.warn(`[streams] unknown ${k} ring layout`);
-      rings[k] = { u32, f32: new Float32Array(buf), f64: new Float64Array(buf), slots: u32[2], slotBytes: u32[3], read: u32[4] };
-      ringArrived[k]?.();
-    });
-  }
+  listenForRings(bridge);
   let settled = false;
   ringArrived[kind] = () => {
     settled = true;
@@ -125,33 +159,6 @@ function requestRing(kind: RingKind, onRing: () => void, onFallback: (why: strin
     () => setTimeout(() => fallback("no buffer arrived"), RING_WAIT_MS),
     (e) => fallback(String(e)),
   );
-}
-
-/** Each update written to `r` since the last look, by its slot's byte offset, oldest first. */
-function forEachNew(r: Ring, fn: (at: number) => void): void {
-  const written = r.u32[4];
-  let k = r.read;
-  if (((written - k) >>> 0) > r.slots - RING_SLOT_MARGIN) k = (written - (r.slots - RING_SLOT_MARGIN)) >>> 0;
-  for (; k !== written; k = (k + 1) >>> 0) {
-    const at = RING_HEADER_BYTES + (k % r.slots) * r.slotBytes;
-    if (r.u32[at >>> 2] !== ((k + 1) >>> 0)) continue; // being rewritten: lapped
-    fn(at);
-  }
-  r.read = written;
-}
-
-/** A meter or spectrum record at `at`: its time and its arrays (views into the ring — copy them). */
-function readRecord(r: Ring, at: number): { time: number; arrays: Float32Array[] } {
-  const count = r.u32[(at + 4) >>> 2];
-  const time = r.f64[(at + 8) >>> 3];
-  const arrays: Float32Array[] = [];
-  let w = (at + 16) >>> 2;
-  for (let i = 0; i < count; i++) {
-    const len = r.u32[w];
-    arrays.push(r.f32.subarray(w + 1, w + 1 + len));
-    w += 1 + len;
-  }
-  return { time, arrays };
 }
 
 const toPairs = (a: Float32Array) => {
@@ -290,7 +297,7 @@ function makeStream<T>(cmd: string, ring?: { kind: RingKind; decode: (time: numb
             const { time, arrays } = readRecord(r, at);
             deliver(decode(time, arrays));
           });
-          else if (r) r.read = r.u32[4]; // nobody listening: skip, don't queue up
+          else if (r) skipToNow(r); // nobody listening: skip, don't queue up
         });
         startRingLoop();
       },
@@ -367,28 +374,14 @@ function pollScopeRing(): void {
   const r = rings.scope;
   if (!r) return;
   const now = performance.now();
-  forEachNew(r, (at) => {
-    const w = at >>> 2;
-    const n = r.u32[w + 1];
-    scopeClock.push(
-      {
-        xy: r.f32.subarray(w + 8, w + 8 + 2 * n),
-        signal: (r.u32[w + 3] & 1) === 1,
-        rate: r.u32[w + 2],
-        t0: r.f64[(at + 16) >>> 3],
-        sent: r.f64[(at + 24) >>> 3],
-      },
-      now,
-      true,
-    );
-  });
+  forEachNew(r, (at) => scopeClock.push(readScopeWindow(r, at), now, true));
 }
 
 /** Start feeding the clock: the shared ring if WebView2 hands one over, the `Channel` if not. */
 function startScopeFeed(): void {
   if (scopeFeed === "ring") {
     const r = rings.scope;
-    if (r) r.read = r.u32[4]; // only what's written from now on
+    if (r) skipToNow(r); // only what's written from now on
     return;
   }
   if (scopeFeed !== "none") return;

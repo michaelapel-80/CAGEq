@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
+import { frameGateWith } from "./frameGate";
 
 /**
  * An optional cap on how often the instruments draw — for seeing how they behave at another
@@ -63,29 +64,20 @@ export function useFrameCap(): number {
   );
 }
 
-/**
- * One per render loop: `due(now)` says whether this frame should draw under the current cap.
- *
- * Paced against a schedule advancing one interval per drawn frame, not against the last frame
- * drawn: "at least an interval since the last one" only ever lands on the first refresh *after*
- * the interval, so 60 on a 144 Hz display would draw every third refresh (48 Hz). The schedule
- * lets a frame up to 15% of an interval early (the loops read `performance.now()`, which jitters
- * by however late the callback ran) and still averages exactly the cap. Falling more than an
- * interval behind (a stall, a hidden window, a cap just lowered) restarts it from now rather than
- * drawing back-to-back to catch up.
- */
+/** One per render loop: `due(now)` says whether this frame should draw under the current cap
+ *  (paced as frameGate.ts describes). */
 export function frameGate(): (now: number) => boolean {
-  let next = 0;
-  return (now) => {
-    if (cap <= 0) {
-      next = 0;
-      return true;
-    }
-    const interval = 1000 / cap;
-    if (now < next - 0.15 * interval) return false;
-    next = now - next > interval ? now + interval : next + interval;
-    return true;
-  };
+  return frameGateWith(() => cap);
+}
+
+/** The cap now, and a subscription to its changes: for a loop that runs elsewhere (a worker). */
+export function frameCap(): number {
+  return cap;
+}
+export function onFrameCap(fn: (cap: number) => void): () => void {
+  const l = () => fn(cap);
+  listeners.add(l);
+  return () => listeners.delete(l);
 }
 
 /** The tuning panels' frame-rate row: a slider over `FRAME_CAPS`. */

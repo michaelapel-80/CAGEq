@@ -1016,9 +1016,15 @@ function link(gl: WebGLRenderingContext, fsSrc: string, vsSrc = VS_QUAD, attribs
   return null;
 }
 
+/** A canvas of the drawing's own: the page's, or in a render worker (no `document` there) an
+ *  `OffscreenCanvas`. Typed as the page's — what's used of either is the same API. */
+function newCanvas(): HTMLCanvasElement {
+  return typeof document !== "undefined" ? document.createElement("canvas") : (new OffscreenCanvas(1, 1) as unknown as HTMLCanvasElement);
+}
+
 /** The scratch canvas both backends hand out from `begin()`, kept in step with the target's size. */
 function makeScratch(target: HTMLCanvasElement) {
-  const cv = document.createElement("canvas");
+  const cv = newCanvas();
   const ctx = cv.getContext("2d");
   const sync = () => {
     if (cv.width !== target.width || cv.height !== target.height) {
@@ -1941,7 +1947,7 @@ function halfFloatRenderable(): boolean {
 }
 function probeHalfFloat(): boolean {
   try {
-    const probe = document.createElement("canvas");
+    const probe = newCanvas();
     probe.width = probe.height = 2;
     const gl = probe.getContext("webgl");
     if (!gl) return false;
@@ -2025,7 +2031,12 @@ export type PhosphorOptions = {
  *  Capability is settled on a throwaway canvas first (see `halfFloatRenderable`) so the caller's
  *  canvas is only ever bound to the context type actually being used — it keeps that type for life.
  *  Returns null only if even a 2D context is unobtainable. */
-export function createPhosphor(target: HTMLCanvasElement, opts: PhosphorOptions = {}): Phosphor | null {
+/** What a phosphor draws into: a page canvas, or a render worker's `OffscreenCanvas` (the same API
+ *  as far as this uses it — contexts, size, context-loss events). */
+export type PhosphorCanvas = HTMLCanvasElement | OffscreenCanvas;
+
+export function createPhosphor(canvas: PhosphorCanvas, opts: PhosphorOptions = {}): Phosphor | null {
+  const target = canvas as HTMLCanvasElement;
   if (halfFloatRenderable()) {
     try {
       const gl = createGl(target, opts.linearLight ?? false);

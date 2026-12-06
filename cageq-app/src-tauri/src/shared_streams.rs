@@ -104,13 +104,13 @@ struct Ring {
     slot_bytes: usize,
     written: u32,
     // Dropped (released) only on the main thread: `drop_webview` and `create` both run there.
-    _buffer: Keep,
+    buffer: Keep,
 }
 
 /// The shared buffer COM object, held only to keep the memory mapped. Its interface pointer isn't
 /// `Send`, but nothing calls it from another thread: the capture thread only writes the memory.
-struct Keep(#[allow(dead_code)] webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2SharedBuffer);
-// SAFETY: see `Keep` — never used off the main thread, only kept alive.
+struct Keep(webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2SharedBuffer);
+// SAFETY: see `Keep` — only kept alive, and posted again (`create`) on the main thread.
 unsafe impl Send for Keep {}
 // SAFETY: `ptr` is the buffer's own mapping, valid while `_buffer` lives; only written under the
 // map's mutex, by one thread at a time.
@@ -247,9 +247,12 @@ unsafe fn record_slot(slot: *mut u8, bytes: usize, time: u64, arrays: &[&[f32]])
     true
 }
 
-/// Create `label`'s ring for `stream` and hand it to the page (replacing any it had: a reload).
+/// Hand `label`'s ring for `stream` to the page, creating it the first time. Asked again (a reload,
+/// or the page's render worker wanting its own view of it: `target`), the same buffer is posted
+/// again, so every view reads the one ring the capture thread writes. `target` is passed through
+/// to the page as `additionalData.for` ("page" unless given), for it to route the buffer.
 /// Must run on the main thread, as WebView2's API does — from `with_webview`'s closure.
-pub fn create(shared: &SharedStreams, label: &str, stream: Stream, pw: tauri::webview::PlatformWebview) -> Result<(), String> {
+pub fn create(shared: &SharedStreams, label: &str, stream: Stream, target: &str, pw: tauri::webview::PlatformWebview) -> Result<(), String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Environment12, ICoreWebView2_17, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
     };
@@ -257,13 +260,23 @@ pub fn create(shared: &SharedStreams, label: &str, stream: Stream, pw: tauri::we
     let err = |what: &str, e: windows_core::Error| format!("shared {} buffer: {what}: {e}", stream.name());
     let (slots, slot_bytes) = stream.shape();
     let size = HEADER_BYTES + slots as usize * slot_bytes;
+    let key = (label.to_string(), stream);
+    // Only a word the page routes on: anything else would be spliced into the JSON below.
+    let target = if target.chars().all(|c| c.is_ascii_alphanumeric()) && !target.is_empty() { target } else { "page" };
+    let data = windows_core::HSTRING::from(format!(r#"{{"kind":"{}","for":"{target}"}}"#, stream.name()));
     unsafe {
-        let env: ICoreWebView2Environment12 = pw.environment().cast().map_err(|e| err("environment", e))?;
         let core: ICoreWebView2_17 = pw
             .controller()
             .CoreWebView2()
             .and_then(|c| c.cast())
             .map_err(|e| err("webview", e))?;
+        let existing = shared.0.lock().ok().and_then(|rings| rings.get(&key).map(|r| r.buffer.0.clone()));
+        if let Some(buffer) = existing {
+            return core
+                .PostSharedBufferToScript(&buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &data)
+                .map_err(|e| err("post", e));
+        }
+        let env: ICoreWebView2Environment12 = pw.environment().cast().map_err(|e| err("environment", e))?;
         let buffer = env.CreateSharedBuffer(size as u64).map_err(|e| err("create", e))?;
         let mut ptr = std::ptr::null_mut();
         buffer.Buffer(&mut ptr).map_err(|e| err("map", e))?;
@@ -276,11 +289,9 @@ pub fn create(shared: &SharedStreams, label: &str, stream: Stream, pw: tauri::we
         (ptr.add(8) as *mut u32).write(slots);
         (ptr.add(12) as *mut u32).write(slot_bytes as u32);
         // In the map before the page sees it, so the first update after can't be missed.
-        let key = (label.to_string(), stream);
         if let Ok(mut rings) = shared.0.lock() {
-            rings.insert(key.clone(), Ring { ptr, slots, slot_bytes, written: 0, _buffer: Keep(buffer.clone()) });
+            rings.insert(key.clone(), Ring { ptr, slots, slot_bytes, written: 0, buffer: Keep(buffer.clone()) });
         }
-        let data = windows_core::HSTRING::from(format!(r#"{{"kind":"{}"}}"#, stream.name()));
         if let Err(e) = core.PostSharedBufferToScript(&buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &data) {
             if let Ok(mut rings) = shared.0.lock() {
                 rings.remove(&key);

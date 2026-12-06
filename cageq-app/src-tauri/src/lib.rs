@@ -1086,7 +1086,7 @@ fn subscribe_scope(
 /// the page then subscribes that stream's `Channel` instead. Async, so it can wait for the main
 /// thread to do the WebView2 part without holding it.
 #[tauri::command]
-async fn subscribe_shared(webview: tauri::Webview, stream: String, subs: State<'_, StreamSubs>) -> Result<(), String> {
+async fn subscribe_shared(webview: tauri::Webview, stream: String, target: Option<String>, subs: State<'_, StreamSubs>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let stream = shared_streams::Stream::parse(&stream).ok_or_else(|| format!("no stream '{stream}'"))?;
@@ -1096,7 +1096,7 @@ async fn subscribe_shared(webview: tauri::Webview, stream: String, subs: State<'
         let (tx, rx) = std::sync::mpsc::channel();
         webview
             .with_webview(move |pw| {
-                let _ = tx.send(shared_streams::create(&shared, &label, stream, pw));
+                let _ = tx.send(shared_streams::create(&shared, &label, stream, target.as_deref().unwrap_or("page"), pw));
             })
             .map_err(|e| e.to_string())?;
         tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(std::time::Duration::from_secs(5)))
@@ -1106,7 +1106,7 @@ async fn subscribe_shared(webview: tauri::Webview, stream: String, subs: State<'
     }
     #[cfg(not(windows))]
     {
-        let _ = (webview, stream, subs);
+        let _ = (webview, stream, target, subs);
         Err("shared buffer: Windows only".into())
     }
 }
