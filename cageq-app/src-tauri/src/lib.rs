@@ -1940,6 +1940,28 @@ fn set_cache_dir_env(dir: &Path) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Rasterize the page's own content (the panels, text, the slot chips' glow) on the CPU, on
+    // the renderer's raster threads, instead of on the GPU process's main thread. The default (GPU
+    // raster) puts a slot switch's repaint there as one 5-16 ms task at 4K, and every canvas
+    // waits behind it — the scopes', drawn on a worker, included — so a frame or two dropped on
+    // each switch (measured: 0 in 48 switches with this, 1-3 a switch without; steady-state CPU
+    // within noise). WebView2 appends this variable to the browser arguments Tauri passes, and
+    // takes it for every window this process opens, pop-outs included: they must all match.
+    // Set before anything spawns a thread or creates a webview; appended to any value already set.
+    #[cfg(windows)]
+    {
+        const VAR: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+        const ARG: &str = "--disable-gpu-rasterization";
+        let mut args = std::env::var(VAR).unwrap_or_default();
+        if !args.contains(ARG) {
+            if !args.is_empty() {
+                args.push(' ');
+            }
+            args.push_str(ARG);
+            std::env::set_var(VAR, args);
+        }
+    }
+
     let mut builder = tauri::Builder::default();
 
     // Enforce a single instance so two CAGEq processes never race on cageq.txt.
