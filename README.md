@@ -273,10 +273,9 @@ taken on faith.
 
 ## Status
 
-Built and working: both audio engines, the fitting pipeline (now pure Rust, no Python at
-runtime), the custom-filter editor, A/B/Dry comparison with loudness matching, and the
-oscilloscope/vectorscope/spectrum-analyzer/meter instrument views. Actively developed — expect
-rough edges.
+Largely feature-complete, and most rough edges should be ironed out by now. It hasn't seen a
+wide deployment, though, so expect the odd surprise on hardware and drivers it hasn't met yet.
+Bug reports are welcome; please include your audio device and Windows version.
 
 ## Getting started
 
