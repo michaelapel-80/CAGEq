@@ -247,6 +247,18 @@ const appliedBands = (st: Stages): Band[] =>
  *  Doubled to 64 alongside the Rust constant, to give `SlotAssignment`'s `Fc`-limited slot
  *  reuse headroom (a slot held back from an unrelated band doesn't shrink the real band count,
  *  but does use up array space until something close enough reclaims it). */
+/** How far a measured layout height (CSS px) may move before the chart-size state follows it.
+ *  Those heights are on-screen rects divided by the app's zoom, and Chromium snaps each zoom's layout
+ *  to device pixels, so the same layout reads a few thousandths of a pixel apart at neighbouring
+ *  zooms. Followed exactly, that closed a loop with the fit-to-window zoom (appZoom.ts), which
+ *  depends on these heights: live, the zoom flipped between 1.41297 and 1.41298 forever, and every
+ *  flip forced a full-page relayout and repaint (~17 fps at 4K, mostly CPU raster). Half a pixel
+ *  is far above that noise and far below anything visible. */
+const LAYOUT_DEADBAND_PX = 0.5;
+function settled(prev: number | null, next: number | null): boolean {
+  return prev !== null && next !== null && Math.abs(next - prev) < LAYOUT_DEADBAND_PX;
+}
+
 const MAX_BANDS = 64;
 
 /** Gain at 16 Hz (dB, preamp excluded) above which the infrasound notice suggests a high-pass.
@@ -2647,8 +2659,9 @@ function App() {
   // net on its own, though — `.chart-wrap`'s own `aspect-ratio:720/215` CSS fallback computes this
   // exact same number, so the browser already paints the correct final height even before this
   // effect's first run; the two are provably identical (same ratio, same width), never "wrong then
-  // corrected". Deliberately NOT rounded, to match: CSS `aspect-ratio` doesn't round either, and
-  // rounding here would introduce a needless mismatch against that fallback at the handoff instant.
+  // corrected". Not rounded, to match: CSS `aspect-ratio` doesn't round either. A change under
+  // `LAYOUT_DEADBAND_PX` is ignored, though: zoom snapping alone moves the measurement that much,
+  // and following it looped with the fit-to-window zoom (see the constant).
   useLayoutEffect(() => {
     const el = chartWrapRef.current;
     if (!el) return;
@@ -2656,7 +2669,8 @@ function App() {
     // A zoom change alone leaves the layout width, and so this, unchanged.
     const measure = () => {
       const w = el.getBoundingClientRect().width / appZoom();
-      setChartWrapHeight(w > 0 ? w * (215 / 720) : null);
+      const h = w > 0 ? w * (215 / 720) : null;
+      setChartWrapHeight((prev) => (settled(prev, h) ? prev : h));
     };
     const ro = new ResizeObserver(measure);
     ro.observe(el);
@@ -2690,7 +2704,7 @@ function App() {
       // CSS units, see chartWrapHeight.
       const h = el.getBoundingClientRect().height / appZoom();
       const chart = wrap.getBoundingClientRect().height / appZoom();
-      if (h > 0 && chart > 0) setChartAreaExtra(h - chart);
+      if (h > 0 && chart > 0) setChartAreaExtra((prev) => (settled(prev, h - chart) ? prev : h - chart));
     };
     const ro = new ResizeObserver(measure);
     ro.observe(el);
