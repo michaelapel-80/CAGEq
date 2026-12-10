@@ -1,5 +1,18 @@
-Smoother instruments: switching slots no longer makes the oscilloscope stutter.
-The notes for 0.22.1 and 0.22.0 are below.
+A steadier oscilloscope trigger on high tones, a choice of how steep its filter is, and a fix for
+a slow main window after resizing.
+The notes for 0.22.2, 0.22.1 and 0.22.0 are below.
+
+- **New:** the oscilloscope's tuning panel has a Trig rolloff setting: how steeply the trigger
+  filter rolls off above its cutoff, 24 dB/oct (the default, as before), 12 dB/oct, or off. The
+  steep filter locks most steadily onto the fundamental of music. For test tones well above the
+  cutoff, 12 or off keeps them steady where the steep filter loses them in noise.
+- **Fixed:** high tones no longer make the triggered waveform jitter from side to side: a 1 to
+  3 kHz tone wandered by up to a quarter of a period, and now holds still.
+- **Fixed:** after resizing the window or switching to full screen, the Correction view could run
+  at a low frame rate until you switched views a few times.
+- **Removed:** the oscilloscope's bandwidth-limit setting.
+
+**0.22.2:** Smoother instruments: switching slots no longer makes the oscilloscope stutter.
 
 - **Faster:** the oscilloscope now draws on its own thread, so work elsewhere in the window (switching
   slots, editing bands) can't hold up its frames. In Roll mode, where every dropped frame shows as a
