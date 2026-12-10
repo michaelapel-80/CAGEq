@@ -11,11 +11,11 @@
  */
 import { frameClock } from "./frameClock";
 import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./biquad";
-import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector } from "./scopeTrigger";
+import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector, type TriggerSlope } from "./scopeTrigger";
 import type { ScopeTake } from "./scopeClock";
 import { createPhosphor, frameDoseMult, heldDoseMult, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
-import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
+import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, lanczosWeights, MAX_PIECES, PIECE_PX } from "./beamPath";
 import type { ScopeEq } from "./Vectorscope";
 
 /** Live-tunable render parameters (see Vectorscope's identical rationale — a live panel beats a
@@ -43,7 +43,6 @@ export type Params = {
   contrast: number; // the display response, intensity^contrast (phosphor.ts's setTone) — 1 = linear
   headroom: number; // how far past the display's white the phosphor saturates (phosphor.ts's setTone) — 1 = at white
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
-  bwLimit: number; // the GPU trace's bandwidth limit, a Gaussian low-pass this many px wide — 0 = off
   speedDim: number; // how much the GPU beam dims where it moves fast — 1 = a real beam's, 0 = a drawn line's
   ease: number; // triggered: how fast the drawn trace eases to each new picture, ms (see SUBSTEP_HZ's doc) — 0 = off
   undistort: boolean;
@@ -53,6 +52,7 @@ export type Params = {
   rollMsPerDivIdx: number;
   rollGlow: number;
   triggerFilterHz: number;
+  triggerSlope: TriggerSlope; // the trigger low-pass's order per pass, 0 = off (scopeTrigger.ts)
   mode: "lr" | "mix";
 };
 // Classic 1-2-5 time/div sequence, same convention a real scope's dial steps through. 10 divisions
@@ -66,35 +66,6 @@ export const DIVISIONS = 10;
 // there, the window being few samples. Measured cost per window, both lanes: ~0.3 ms for a tone,
 // ~0.6 ms for dense content at the default 50 ms, ~1.8 ms at 100 ms of 96 kHz.
 const DENSE_PIECES = 4;
-// The bandwidth limit's smallest sigma worth filtering with, in samples (see bwLimit): below it the
-// kernel is all but a single tap.
-const BW_MIN_SIGMA = 0.3;
-// Above this sigma (samples) the Gaussian is approximated by three running box sums instead (see
-// boxBlur): their cost doesn't grow with the width, where direct taps at the longest timebase
-// (sigma ~23 samples at 100 ms of 96 kHz, 3 px) cost ~3 ms a window. Three boxes come within a few
-// percent of a Gaussian, and a box is all-positive too, so still no overshoot.
-const BW_DIRECT_MAX_SIGMA = 3;
-
-/** Box widths (odd) for `passes` running box sums approximating a Gaussian of standard deviation
- *  `sigma` — the usual mix of two adjacent odd widths, chosen to match the variance. */
-function boxesForGauss(sigma: number, passes: number): number[] {
-  let wl = Math.floor(Math.sqrt((12 * sigma * sigma) / passes + 1));
-  if (wl % 2 === 0) wl--;
-  const m = Math.round((12 * sigma * sigma - passes * wl * wl - 4 * passes * wl - 3 * passes) / (-4 * wl - 4));
-  return Array.from({ length: passes }, (_, i) => (i < m ? wl : wl + 2));
-}
-
-/** One running box sum of odd width `w` over `src[0, n)` into `dst`, ends held. */
-function boxBlur(src: Float32Array, dst: Float32Array, n: number, w: number): void {
-  const r = (w - 1) / 2;
-  const at = (k: number) => src[Math.min(n - 1, Math.max(0, k))];
-  let acc = 0;
-  for (let k = -r; k <= r; k++) acc += at(k);
-  for (let k = 0; k < n; k++) {
-    dst[k] = acc / w;
-    acc += at(k + r + 1) - at(k - r);
-  }
-}
 export const REF_SIZE = 512; // beam width authored against this reference height, then scaled
 // Peak-hold ballistics for the faint clip-reference lines — instant attack, brief hold, then
 // linear-dB release (a PPM-style follower, same shape as the level meter's — values mirror
@@ -193,6 +164,10 @@ const RING_CAP = 1 << 17; // ~2.7 s at 48 kHz / ~680 ms at 192 kHz — generous,
 // Where the trigger point sits across the display window, in whole divisions so it lands on a
 // graticule line (it used to be a quarter of the window: 2.5 divisions, between two lines).
 const TRIGGER_PRE_DIVS = 2;
+// Below this shift on screen (px), the window is read at the nearest sample instead of interpolated
+// to the fractional edge: a long timebase packs many samples per pixel, where the shift is invisible
+// and the interpolation (LANCZOS_TAPS per sample, both lanes) would only cost.
+const SUBSAMPLE_MIN_PX = 0.05;
 const TRIGGER_SEARCH_MS = 250; // how far back to look for a qualifying edge before giving up
 // How long one edge may go on being drawn, in audio arriving after it was first drawn, ms. Until a
 // newer edge comes along the search keeps finding the same one, and the picture then stands still:
@@ -352,12 +327,6 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   // One lane's samples for the reconstruction, padded by LANCZOS_A each side (the window's own end
   // samples held). Grown, never shrunk.
   let laneVals = new Float32Array(0);
-  // The same, before the bandwidth limit (see bwLimit), and its kernel for the sigma it was built
-  // for. Grown, never shrunk.
-  let laneRaw = new Float32Array(0);
-  let laneTmp = new Float32Array(0);
-  let bwKernel = new Float32Array(0);
-  let bwKernelSigma = -1;
   let dispRBuf = new Float64Array(0);
   // The eased trace (the Ease setting), per channel, and when it was last stepped: one that has
   // gone unused (a timebase change, free-run, a quiet spell) snaps to the next picture.
@@ -506,8 +475,8 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         // value, one sample at a time so the filter's state stays continuous across windows (no
         // re-filtering, no transient reset). Rebuild the filter only when rate/cutoff changed, and
         // then run the reachable history through it again (TRIGGER_REFILTER_MS).
-        if (!trig || trig.rate !== rate || trig.hz !== p.triggerFilterHz) {
-          trig = triggerDetector(rate, p.triggerFilterHz);
+        if (!trig || trig.rate !== rate || trig.hz !== p.triggerFilterHz || trig.slope !== p.triggerSlope) {
+          trig = triggerDetector(rate, p.triggerFilterHz, p.triggerSlope);
           const from = totalWritten - Math.min(totalWritten, RING_CAP, Math.round((rate * TRIGGER_REFILTER_MS) / 1000));
           for (let i = from; i < totalWritten; i++) {
             const idx = phys(i);
@@ -582,7 +551,9 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
           const searchSamples = Math.round(rate * (TRIGGER_SEARCH_MS / 1000));
           const tMin = Math.max(totalWritten - ringCount + preSamples, tMax - searchSamples);
           const edge = findRisingEdge(trig, ringTrig, phys, totalWritten - ringCount, totalWritten - 1, tMin, tMax);
-          if (edge !== null && edge !== lastEdge) {
+          // Another edge, not the same one found again: the search re-runs from a newer end each
+          // frame, so the same crossing's fractional position moves by a hair.
+          if (edge !== null && Math.abs(edge - lastEdge) >= 0.5) {
             lastEdge = edge;
             lastEdgeSince = totalWritten;
           }
@@ -596,10 +567,35 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         }
         dispL = dispLBuf;
         dispR = dispRBuf;
-        for (let j = 0; j < windowSamples; j++) {
-          const idx = phys(t - preSamples + j);
-          dispL[j] = ringL[idx];
-          dispR[j] = ringR[idx];
+        // The edge is fractional (findRisingEdge), so the window starts between two samples: read
+        // it band-limited at that offset (beamPath.ts's Lanczos), or a high tone's picture steps by
+        // a whole sample as its crossings drift against the sample grid. Only where a sample spans
+        // enough of the screen for that to show; denser, the nearest sample.
+        const start = Math.floor(t);
+        const frac = t - start;
+        const first = start - preSamples;
+        if (Math.min(frac, 1 - frac) * (W / (windowSamples - 1)) >= SUBSAMPLE_MIN_PX) {
+          const wts = lanczosWeights(frac);
+          const lo = totalWritten - ringCount;
+          const hi = totalWritten - 1;
+          for (let j = 0; j < windowSamples; j++) {
+            let l = 0;
+            let r = 0;
+            for (let k = 0; k < LANCZOS_TAPS; k++) {
+              const idx = phys(Math.min(hi, Math.max(lo, first + j + k - LANCZOS_A + 1))); // ends held
+              l += wts[k] * ringL[idx];
+              r += wts[k] * ringR[idx];
+            }
+            dispL[j] = l;
+            dispR[j] = r;
+          }
+        } else {
+          const off = first + Math.round(frac);
+          for (let j = 0; j < windowSamples; j++) {
+            const idx = phys(off + j);
+            dispL[j] = ringL[idx];
+            dispR[j] = ringR[idx];
+          }
         }
       }
     }
@@ -754,17 +750,6 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         // (see PIECE_PX), and the spot is round (see TraceSegments' `round`): together, a smooth
         // curve reads as one, with no dot at the joins.
         //
-        // Optionally band-limited first (bwLimit), a real scope's "BW limit" switch, with its
-        // cutoff set in screen pixels rather than Hz: a Gaussian low-pass, sigma = bwLimit px of
-        // sweep. Gaussian because its step response has no overshoot — a square wave keeps flat
-        // tops, its edges round over ~2.5 sigma — where a steeper filter would ring (Gibbs). In
-        // pixels because what it's for is detail finer than the timebase can show as shape: at a
-        // long timebase dense content has many samples per pixel, and what's finer than a few
-        // pixels across only shows as vertical grass and speckle. At short timebases sigma falls
-        // well under a sample, and it does nothing (skipped under BW_MIN_SIGMA). The cost: high-
-        // frequency content shows less of its height there (a 10 kHz tone at 5 ms/div shrinks
-        // toward a line), which is why it's a setting.
-        //
         // How much a fast stretch dims is a setting too (speedDim): brightness per length goes as
         // (sweep step / length)^speedDim, so 1 is the beam above and 0 a drawn line, every part of
         // the path as bright as a flat stretch, as before the beam was simulated. In between, fast
@@ -775,23 +760,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         const step = W / (dispN - 1);
         const maxPieces = Math.min(MAX_PIECES, Math.max(DENSE_PIECES, Math.ceil(step)));
         const padded = dispN + LANCZOS_TAPS;
-        if (laneVals.length < padded) {
-          laneVals = new Float32Array(padded);
-          laneRaw = new Float32Array(padded);
-          laneTmp = new Float32Array(padded);
-        }
-        // The bandwidth limit's sigma, in samples, and its kernel (rebuilt when that changes).
-        const bwSigma = p.bwLimit / step;
-        const bwOn = bwSigma >= BW_MIN_SIGMA;
-        const bwBoxes = bwOn && bwSigma > BW_DIRECT_MAX_SIGMA ? boxesForGauss(bwSigma, 3) : null;
-        if (bwOn && !bwBoxes && bwSigma !== bwKernelSigma) {
-          const r = Math.ceil(3 * bwSigma);
-          bwKernel = new Float32Array(2 * r + 1);
-          let sum = 0;
-          for (let j = -r; j <= r; j++) sum += bwKernel[j + r] = Math.exp((-0.5 * j * j) / (bwSigma * bwSigma));
-          for (let j = 0; j < bwKernel.length; j++) bwKernel[j] /= sum;
-          bwKernelSigma = bwSigma;
-        }
+        if (laneVals.length < padded) laneVals = new Float32Array(padded);
         let o = 0;
         const built = performance.now();
         for (let pass = 0; pass < passes; pass++) {
@@ -799,21 +768,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
           const passGlow = p.glow * (passes > 1 ? passWeights[pass] : 1);
           for (let lane = 0; lane < lanes.length; lane++) {
             const { cy, amp } = lanes[lane];
-            const src = bwOn ? laneRaw : laneVals;
-            for (let k = 0; k < padded; k++) src[k] = valueAt(Math.min(dispN - 1, Math.max(0, k - LANCZOS_A)), lane);
-            if (bwBoxes) {
-              boxBlur(laneRaw, laneTmp, padded, bwBoxes[0]);
-              boxBlur(laneTmp, laneRaw, padded, bwBoxes[1]);
-              boxBlur(laneRaw, laneVals, padded, bwBoxes[2]);
-            } else if (bwOn) {
-              // The window's ends held beyond it, as the padding already is.
-              const r = (bwKernel.length - 1) / 2;
-              for (let k = 0; k < padded; k++) {
-                let v = 0;
-                for (let j = -r; j <= r; j++) v += bwKernel[j + r] * laneRaw[Math.min(padded - 1, Math.max(0, k + j))];
-                laneVals[k] = v;
-              }
-            }
+            for (let k = 0; k < padded; k++) laneVals[k] = valueAt(Math.min(dispN - 1, Math.max(0, k - LANCZOS_A)), lane);
             let x0 = 0;
             let y0 = cy - laneVals[LANCZOS_A] * amp;
             for (let i = 0; i < dispN - 1; i++) {

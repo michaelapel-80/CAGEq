@@ -38,6 +38,13 @@ export function lanczosRow(frac: number): number {
   return Math.round(frac * LANCZOS_PHASES) * LANCZOS_TAPS;
 }
 
+/** The LANCZOS_TAPS weights for a position `frac` (0..1) past a sample, taps from LANCZOS_A − 1
+ *  samples before it to LANCZOS_A after (a view into the table: read it, don't keep it). */
+export function lanczosWeights(frac: number): Float32Array {
+  const row = lanczosRow(frac);
+  return LANCZOS_TABLE.subarray(row, row + LANCZOS_TAPS);
+}
+
 /** The band-limited value at `row`'s position in interval `i` of `vals`, a series padded by
  *  LANCZOS_A on each side (sample `s` at `vals[s + LANCZOS_A]`, the ends held beyond it). */
 export function lanczosAt(vals: Float32Array, i: number, row: number): number {

@@ -17,8 +17,6 @@ import type { TimeScopeWorkerIn, TimeScopeWorkerOut } from "./timeScopeWorker";
 // trace's slow points roll off rather than standing out as dots. speedDim 1, the real beam's: it
 // was 0.75 to keep dense content a readable stroke rather than a speckle (see where it's applied),
 // which the triggered trace's easing (SUBSTEP_HZ's doc) now does better.
-// bwLimit off: dense content can get a bit grainy without it, which the tuning above mostly
-// mitigates, but a moving signal is harder to follow with it on. Left in as a setting.
 // triggerFilterHz 120: a lower cutoff locks more steadily (fewer harmonics to hop between), but
 // also follows fewer and slower edges — under deep bass the picture changes only once per long
 // period. It was 120 once because low cutoffs stopped triggering at all (the filtered waveform
@@ -42,7 +40,6 @@ const DEFAULTS: Params = {
   contrast: 1.4,
   headroom: 8.0,
   bloomWhite: 0.25,
-  bwLimit: 0.0,
   speedDim: 1.0,
   ease: 8,
   undistort: true,
@@ -54,6 +51,9 @@ const DEFAULTS: Params = {
   // itself frame after frame (persistence, easing passes).
   rollGlow: ROLL_GLOW_DEFAULT,
   triggerFilterHz: 120,
+  // The 2nd-order Butterworth: locks onto the fundamental of harmonic-rich music most steadily.
+  // Tones far above the knob are better with 1 or off (scopeTrigger.ts's TriggerSlope).
+  triggerSlope: 2,
   mode: "mix",
 };
 // Curated Trail/Tail/Glow combinations — see SpectrumScope's own PRESETS doc for the full
@@ -407,6 +407,7 @@ export function TimeScope({
   };
   const setNum = (k: NumKey, v: number) => {
     if (fill && k === "speedDim") setPopSpeedDimStored(v);
+    else if (k === "triggerSlope") set(k, v === 0 || v === 1 ? v : 2);
     else set(k, v);
   };
   // In the pop-out, Reset also puts its own settings back to theirs.
@@ -417,7 +418,7 @@ export function TimeScope({
       setPopSpeedDimStored(POPOUT_SPEED_DIM_DEFAULT);
     }
   };
-  type NumKey = "trailTau" | "tail" | "glow" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "bwLimit" | "speedDim" | "triggerFilterHz" | "ease";
+  type NumKey = "trailTau" | "tail" | "glow" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "speedDim" | "triggerFilterHz" | "triggerSlope" | "ease";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.01, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
@@ -429,9 +430,9 @@ export function TimeScope({
     { key: "contrast", label: t("scope.contrast"), hint: t("scope.contrastHint"), min: 1, max: 3, step: 0.05 },
     { key: "headroom", label: t("scope.headroom"), hint: t("scope.headroomHint"), min: 0.5, max: 16, step: 0.1 },
     { key: "bloomWhite", label: t("scope.bloomWhite"), hint: t("scope.bloomWhiteHint"), min: 0, max: 1, step: 0.05 },
-    { key: "bwLimit", label: t("scope.bwLimit"), hint: t("scope.bwLimitHint"), min: 0, max: 3, step: 0.1 },
     { key: "speedDim", label: t("scope.speedDim"), hint: t("scope.speedDimHint"), min: 0, max: 1, step: 0.05 },
     { key: "triggerFilterHz", label: t("scope.trigFilter"), hint: t("scope.trigFilterHint"), min: 20, max: 1000, step: 10 },
+    { key: "triggerSlope", label: t("scope.trigSlope"), hint: t("scope.trigSlopeHint"), min: 0, max: 2, step: 1 },
     { key: "ease", label: t("scope.ease"), hint: t("scope.easeHint"), min: 0, max: 60, step: 1 },
   ];
   const rolling = !params.trigger;
@@ -439,8 +440,8 @@ export function TimeScope({
     ? (ROLL_MS_PER_DIV_STEPS[params.rollMsPerDivIdx] ?? ROLL_MS_PER_DIV_STEPS[0])
     : (MS_PER_DIV_STEPS[params.msPerDivIdx] ?? MS_PER_DIV_STEPS[0]);
   // What roll mode doesn't use: the trail and its presets (a moving picture, no persistence), the
-  // trigger's, and the trace's own shaping (bandwidth limit, speed dimming — see rollScope.ts).
-  const ROLL_UNUSED: NumKey[] = ["trailTau", "tail", "bwLimit", "speedDim", "triggerFilterHz", "ease"];
+  // trigger's, and the trace's own shaping (speed dimming — see rollScope.ts).
+  const ROLL_UNUSED: NumKey[] = ["trailTau", "tail", "speedDim", "triggerFilterHz", "triggerSlope", "ease"];
   // Glow is roll's own there (see DEFAULTS.rollGlow), on a range to match.
   const controls = rolling
     ? CONTROLS.filter((c) => !ROLL_UNUSED.includes(c.key)).map((c) => (c.key === "glow" ? { ...c, key: "rollGlow" as const, max: 40, step: 0.1 } : c))
@@ -573,9 +574,17 @@ export function TimeScope({
                   max={cc.max}
                   step={cc.step}
                   value={view[cc.key]}
+                  // The cutoff does nothing with the filter off.
+                  disabled={cc.key === "triggerFilterHz" && view.triggerSlope === 0}
                   onChange={(e) => setNum(cc.key, Number(e.currentTarget.value))}
                 />
-                <b>{view[cc.key].toFixed(cc.step >= 1 ? 0 : cc.step >= 0.1 ? 1 : cc.step >= 0.01 ? 2 : 3)}</b>
+                <b>
+                  {cc.key === "triggerSlope"
+                    ? view.triggerSlope === 0
+                      ? t("scope.trigSlopeOff")
+                      : 12 * view.triggerSlope // dB/oct, bare like every other row's value (the hint says the unit)
+                    : view[cc.key].toFixed(cc.step >= 1 ? 0 : cc.step >= 0.1 ? 1 : cc.step >= 0.01 ? 2 : 3)}
+                </b>
               </label>
             ))}
             <div className="vs-tune-sep" />
