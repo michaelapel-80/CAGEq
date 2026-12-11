@@ -527,7 +527,7 @@
   },
 
   "infrasound": {
-    "hint": "This correction lifts the infrasound range by {{db}} dB (at 16 Hz). Little content carries any — music mastered for consumer playback rarely does, and a film's stereo downmix usually filters it out of the LFE channel too. Where it is present, it isn't audible, and unlike a large subwoofer, headphones can't make you feel it with your whole body — but it can quickly push the driver to its excursion limit, causing distortion or even damage. A high-pass filter removes it from the signal.",
+    "hint": "This correction lifts the infrasound range by {{db}} dB (at 16 Hz). Little content carries any — music mastered for consumer playback rarely does, and a film's stereo downmix usually filters it out of the LFE channel too. Where it is present, it isn't audible, and unlike a large subwoofer, headphones can't make you feel it with your whole body — but it can quickly push the driver to its excursion limit, causing distortion or even damage. A high-pass filter removes it, but it also audibly shifts the timing of the lowest bass against the upper bass. Depending on the mix, kick and bass can sound tighter or looser, so compare it by ear.",
     "add": "Add high-pass (20 Hz, 24 dB/oct)",
     "dismiss": "Don't show again for this setup"
   },
