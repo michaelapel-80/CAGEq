@@ -1891,7 +1891,13 @@ select:disabled {
   background: transparent;
   color: inherit;
 }
+/* A fixed height, not a line box: an input's comes from the font's own line height, which rounds
+   differently once the window's fit-to-window zoom scales the font, so the static text cells below
+   (a high-pass's, a tilt's) were up to a pixel taller per cell at full screen, and a slot with a
+   high-pass overflowed the band strip into scroll bars. */
 .tg-num {
+  box-sizing: border-box;
+  height: 1.7rem;
   width: 100%;
   text-align: center;
   background: transparent;
@@ -2026,11 +2032,13 @@ select:disabled {
   box-shadow: 0 0 5px -1px color-mix(in srgb, var(--tg, #16a34a) 80%, transparent);
 }
 /* Static text where an editable number would be — the slope's unit, and "BW" for the Q a
-   Butterworth high-pass doesn't have. Same box as the inputs beside it, so rows line up. */
+   Butterworth high-pass doesn't have. Same box as the inputs beside it (.tg-num's height), so rows
+   line up. */
 .tg-slope-unit,
 .tg-q-none {
-  display: block;
-  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   font-size: 0.7rem;
   opacity: 0.7;
 }

@@ -28,8 +28,8 @@ const SHORT_ZOOM = 0.9;
  *  over and bring up a scroll bar with next to no range. */
 const FIT_SLACK_PX = 2;
 
-/** A new fit within this fraction of the current zoom keeps the current one (0.1%: under a pixel
- *  across the whole window). See `fitAppToWindow`'s end. */
+/** A new fit within this fraction of the current zoom keeps the current one (0.1%: 1.4 px across a
+ *  1392 px window, inside FIT_SLACK_PX). See `fitAppToWindow`'s end. */
 const ZOOM_EPSILON = 1e-3;
 
 /** Fired on `window` after the app's zoom changed. */
