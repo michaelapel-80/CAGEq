@@ -149,6 +149,14 @@ const MAX_PIECES = 32;
 // release: the last light of a level goes out all at once, and the mark shouldn't jump with it.
 const PEAK_LIT_LEVEL = 6 / 255;
 const PEAK_FALL_DB_PER_SEC = 20;
+// A level's light has a soft top edge, which fades row by row: resting right on it, the mark crept a
+// pixel at a time (2-3 px in the second after a short beep at contrast 2.2). So it stays where it is
+// until the light under it is all but gone (PEAK_HOLD_LEVEL), then falls in one go and follows the
+// edge until the next peak. Never more than PEAK_HOLD_DB above the light still showing, or a lower
+// level carrying on underneath would be read too high for longer: with this, the mark leaves at
+// most 0.2-0.3 s later than without (simulated, contrast 1.4 and 2.2).
+const PEAK_HOLD_LEVEL = 2 / 255;
+const PEAK_HOLD_DB = 0.75;
 // Shortest segment drawn: a beam standing still still deposits its energy, just on a tiny stretch.
 const MIN_SEG_PX = 0.05;
 const toDbLin = (lin: number) => (lin > 0 ? 20 * Math.log10(lin) : -Infinity);
@@ -320,6 +328,7 @@ export function Meter({
     // The GPU path's light, for the peak mark. The 2D fallback's mark is just the backend's follower.
     const column = phos.addSegments ? createPhosphorColumn([ar, ag, ab]) : null;
     let peakDb = -Infinity; // where the mark is
+    let peakFalling = false; // left its peak (PEAK_HOLD_LEVEL)
     let peakShown = false;
 
     let raf = 0;
@@ -542,9 +551,21 @@ export function Meter({
       phos.commit(dt, p.trailTau, p.tail, doseMult);
       column?.commit(dt, p.trailTau, p.tail, doseMult, p.saturation, p.headroom, lineWidth);
 
-      const litRow = column ? column.top(excitationShowing(PEAK_LIT_LEVEL, p.contrast, [ar, ag, ab])) : -1;
+      const topRow = (level: number) => (column ? column.top(excitationShowing(level, p.contrast, [ar, ag, ab])) : -1);
+      const litRow = topRow(PEAK_LIT_LEVEL);
       const target = Math.max(peakDbRef.current, litRow < 0 ? -Infinity : (litRow / cv.height) * LEVEL_MIN_DB);
-      peakDb = target >= peakDb ? target : Math.max(target, peakDb - PEAK_FALL_DB_PER_SEC * dt);
+      if (target >= peakDb) {
+        if (target > peakDb) peakFalling = false;
+        peakDb = target;
+      } else {
+        if (!peakFalling) {
+          // The row the mark rests on (the small slack: a whole row, give or take rounding).
+          const row = Math.ceil((peakDb / LEVEL_MIN_DB) * cv.height - 1e-6);
+          const held = topRow(PEAK_HOLD_LEVEL);
+          peakFalling = peakDb - target > PEAK_HOLD_DB || held < 0 || held > row;
+        }
+        if (peakFalling) peakDb = Math.max(target, peakDb - PEAK_FALL_DB_PER_SEC * dt);
+      }
       const el = peakMarkRef.current;
       if (el) {
         // Outlives `live` while there's still light to top.
