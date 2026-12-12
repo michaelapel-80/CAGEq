@@ -12,7 +12,7 @@ import { TiltGlyph } from "./TiltGlyph";
 import { accentRgb, createPhosphor, DOSE_REF_FPS, type TraceStroke } from "./phosphor";
 import { tessellatedCapacity, tessellateSmooth, traceSmooth } from "./spline";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
-import { fmtSnappedHz, noteShift, snapBin, snapRequested, snapSpan, SNAP_SPAN_COLOR } from "./peakSnap";
+import { fmtReadoutHz, fmtSnappedHz, noteShift, snapBin, snapRequested, snapSpan, SNAP_SPAN_COLOR } from "./peakSnap";
 
 /**
  * Interactive diagram.
@@ -293,10 +293,6 @@ export const EQ_V_INSET_FRAC = 0;
 // which would otherwise blow the scale out to ±24 dB. Still drawn full-range (then clipped).
 const RANGE_F_MAX = 12000;
 const fmtHz = (f: number) => (f >= 1000 ? `${f / 1000}k` : `${f}`);
-/** Precise continuous-frequency formatting for the hover cursor readout — unlike `fmtHz` above
- *  (built for a handful of fixed, always-round grid-tick values), this takes an arbitrary hovered
- *  frequency. Same formatting SpectrumScope's own `fmtPeakHz` uses, for the same reading. */
-const fmtCursorHz = (hz: number) => (hz >= 1000 ? `${(hz / 1000).toFixed(hz >= 10000 ? 1 : 2)} kHz` : `${Math.round(hz)} Hz`);
 // Plain cool white, not an accent colour — a reading tool, not a curve, same reasoning as
 // SpectrumScope's identically-named constant.
 const CURSOR_LINE_COLOR = "rgba(230,240,255,0.55)";
@@ -1111,7 +1107,7 @@ export function EqChart({
           dbText = `${(raw - corrAt(i0, ft, hz)).toFixed(1)} dB`;
         }
         cursorShown = true;
-        if (cursorHzRef.current) cursorHzRef.current.textContent = snapped ? fmtSnappedHz(hz) : fmtCursorHz(hz);
+        if (cursorHzRef.current) cursorHzRef.current.textContent = snapped ? fmtSnappedHz(hz) : fmtReadoutHz(hz);
         if (cursorHintRef.current) cursorHintRef.current.style.visibility = snappable && !snapped ? "visible" : "hidden"; // space always reserved: the label keeps its width
         if (cursorDbRef.current) cursorDbRef.current.textContent = dbText;
         if (cursorElRef.current) {

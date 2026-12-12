@@ -13,7 +13,7 @@ import {
   useTone,
 } from "./toneStore";
 
-const fmtHz = (v: number) => (v >= 1000 ? `${+(v / 1000).toFixed(2)}k` : `${Math.round(v)}`);
+const fmtHz = (v: number) => (v >= 999.5 ? `${+(v / 1000).toFixed(2)}k` : `${Math.round(v)}`);
 
 /** A small pictogram in the strip glyphs' style (20×14, stroked). */
 function Glyph({ d }: { d: string }) {

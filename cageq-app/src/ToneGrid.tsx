@@ -107,10 +107,10 @@ const fcBounds = (f: ToneBand): [number, number] => {
   }
 };
 
-const fmtHz = (v: number) => (v >= 1000 ? `${+(v / 1000).toFixed(2)}k` : `${Math.round(v)}`);
+const fmtHz = (v: number) => (v >= 999.5 ? `${+(v / 1000).toFixed(2)}k` : `${Math.round(v)}`);
 // Spoken/label form with the unit attached (kHz / Hz) — the compact `fmtHz` "1.2k" would read
 // as "1.2k Hz" once a bare " Hz" is appended, so aria strings carry the full unit here instead.
-const fmtHzUnit = (v: number) => (v >= 1000 ? `${+(v / 1000).toFixed(2)} kHz` : `${Math.round(v)} Hz`);
+const fmtHzUnit = (v: number) => (v >= 999.5 ? `${+(v / 1000).toFixed(2)} kHz` : `${Math.round(v)} Hz`);
 const fmtGain = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(1)}`;
 const fmtSlope = (v: number) => `${v > 0 ? "+" : ""}${v.toFixed(2)}`;
 /** A tilt's slope tints from this (dB/oct) up to full at ±TILT_MAX_SLOPE, like gain does. */

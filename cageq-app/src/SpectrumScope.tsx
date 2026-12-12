@@ -15,7 +15,7 @@ import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { FftSizeRow, type SpectrumData } from "./EqChart";
 import type { ScopeEq } from "./Vectorscope";
 import { APP_ZOOM_EVENT } from "./appZoom";
-import { fmtSnappedHz, noteShift, snapBin, snapRequested, snapSpan, SNAP_SPAN_COLOR } from "./peakSnap";
+import { fmtReadoutHz, fmtSnappedHz, noteShift, snapBin, snapRequested, snapSpan, SNAP_SPAN_COLOR } from "./peakSnap";
 
 /** Live-tunable render parameters — same rationale as Vectorscope/TimeScope's panels. `trailTau`
  *  is a genuine phosphor decay time constant, and `tail` the multiplier applied to it for faint
@@ -226,14 +226,6 @@ const FREQ_TICKS_LIN = [20, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 
 
 // hermiteTangent/traceSmooth moved to spline.ts — EqChart's spectrum backdrop grew the same
 // per-bin-staircase-visible-as-jagged problem this trace solved and now shares the fix.
-
-
-/** Format a peak frequency for the numeric readout below the tube — unlike EqChart's `fmtHz`
- *  (built for a handful of fixed, always-round grid-tick values), this has to handle an arbitrary
- *  continuous bin frequency without printing a long float tail. */
-function fmtPeakHz(hz: number): string {
-  return hz >= 1000 ? `${(hz / 1000).toFixed(hz >= 10000 ? 1 : 2)} kHz` : `${Math.round(hz)} Hz`;
-}
 
 // Up to this many peaks are ever shown/marked — a handful more than one but still scannable at a
 // glance without crowding the readout row or the tube itself.
@@ -920,7 +912,7 @@ export function SpectrumScope({
             if (!slot || !hzSpan || !dbSpan) continue;
             if (j < tracked.length) {
               const t = tracked[j];
-              hzSpan.textContent = fmtPeakHz(t.hz);
+              hzSpan.textContent = fmtReadoutHz(t.hz);
               dbSpan.textContent = `${t.db.toFixed(1)} dB`;
               // Same Fc→hue mapping ToneGrid's Fc readout uses, at the same full strength — a
               // peak's frequency reads as the same colour here as a band tuned to it would there.
@@ -1015,7 +1007,7 @@ export function SpectrumScope({
           const t = fi - i0;
           dbText = `${(pScratch[i0] * (1 - t) + pScratch[i1] * t).toFixed(1)} dB`;
         }
-        if (cursorHzRef.current) cursorHzRef.current.textContent = snapped ? fmtSnappedHz(hz) : fmtPeakHz(hz);
+        if (cursorHzRef.current) cursorHzRef.current.textContent = snapped ? fmtSnappedHz(hz) : fmtReadoutHz(hz);
         if (cursorHintRef.current) cursorHintRef.current.style.visibility = snappable && !snapped ? "visible" : "hidden"; // space always reserved: the label keeps its width
         if (cursorDbRef.current) cursorDbRef.current.textContent = dbText;
         if (cursorElRef.current) {

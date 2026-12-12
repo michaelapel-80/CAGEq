@@ -79,6 +79,13 @@ export function snapSpan(n: number, fi: number): [number, number] {
 /** Fill for that search window: the cursor line's colour, barely there. */
 export const SNAP_SPAN_COLOR = "rgba(230,240,255,0.07)";
 
+/** An arbitrary frequency for a numeric readout: whole hertz, then kHz with two decimals, one from
+ *  10 kHz. The steps are where the *shown* value gets there, not the frequency: a tone measured as
+ *  999.8 Hz read "1000 Hz" and at 1000.1 Hz "1.00 kHz", flipping unit with no change to see. */
+export function fmtReadoutHz(hz: number): string {
+  return hz >= 999.5 ? `${(hz / 1000).toFixed(hz >= 9995 ? 1 : 2)} kHz` : `${Math.round(hz)} Hz`;
+}
+
 /** A snapped peak's frequency for the readout: a tenth of a hertz at every frequency, the
  *  backend's own rounding of `peak_hz`. Measured (cageq-monitor's
  *  `peak_hz_accuracy_across_frequency_window_and_noise`), the refinement is within ~0.1 Hz while
@@ -88,5 +95,5 @@ export const SNAP_SPAN_COLOR = "rgba(230,240,255,0.07)";
  *  hertz with one decimal ("100.4 Hz"). An unsnapped cursor keeps its coarser format:
  *  there the position is only as precise as a pixel (~170 Hz near 19 kHz). */
 export function fmtSnappedHz(hz: number): string {
-  return hz >= 1000 ? `${(hz / 1000).toFixed(4)} kHz` : `${hz.toFixed(1)} Hz`;
+  return hz >= 999.95 ? `${(hz / 1000).toFixed(4)} kHz` : `${hz.toFixed(1)} Hz`;
 }
