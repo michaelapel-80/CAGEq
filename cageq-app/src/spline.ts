@@ -106,3 +106,23 @@ export function tessellateSmooth(xs: Float64Array, ys: Float64Array, n: number, 
   }
   return k;
 }
+
+/** The same curve sampled at `per` evenly spaced x per segment, plus the last point: `(n - 1) * per
+ *  + 1` heights into `out`. For a curve that is eased or swept between shapes: on a fixed grid that
+ *  is linear, where the tangents' limiting isn't (the curve through a mix of two point sets is not
+ *  the mix of their two curves). */
+export function sampleSmooth(xs: Float64Array, ys: Float64Array, n: number, per: number, out: Float64Array): void {
+  for (let i = 0; i < n - 1; i++) {
+    const h = xs[i + 1] - xs[i];
+    const m0 = hermiteTangent(xs, ys, n, i) * h;
+    const m1 = hermiteTangent(xs, ys, n, i + 1) * h;
+    const y0 = ys[i];
+    const dy = ys[i + 1] - y0;
+    for (let j = 0; j < per; j++) {
+      const t = j / per;
+      const u = 1 - t;
+      out[i * per + j] = y0 + dy * t * t * (3 - 2 * t) + m0 * t * u * u - m1 * t * t * u;
+    }
+  }
+  out[(n - 1) * per] = ys[n - 1];
+}

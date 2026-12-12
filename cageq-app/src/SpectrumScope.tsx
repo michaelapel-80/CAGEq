@@ -10,7 +10,7 @@ import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
 import { spectrumAt } from "./streams";
 import { accentRgb, createPhosphor, retuneForRelativeContrast, substepWeights } from "./phosphor";
-import { tessellatedCapacity, tessellateSmooth, traceSmooth } from "./spline";
+import { sampleSmooth } from "./spline";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { FftSizeRow, type SpectrumData } from "./EqChart";
 import type { ScopeEq } from "./Vectorscope";
@@ -129,8 +129,6 @@ const TAU_REF = 0.1;
 // toward the floor, which only ever stood in for it: the floor's noise reads dim because it is
 // jagged, not because it is low. Energy per pixel of width = glow x this.
 const SWEEP_ENERGY = 1;
-// Shortest piece drawn: a piece of no length still deposits its energy, just on a tiny stretch.
-const MIN_SEG_PX = 0.05;
 
 function computeCorrectionCurve(eq: ScopeEq, s: SpectrumData, n: number, sampleRate: number | undefined, linear: boolean): Float64Array {
   const arr = new Float64Array(n);
@@ -200,16 +198,25 @@ const GRID_ALPHA = 0.22;
 // has), and 0.05 read as visibly laggy here — 0.03 is barely above the backend's own SPEC_TAU_SECS
 // (0.02) smoothing, just enough to fix the stepping without adding a perceptible extra delay.
 const STROKE_SMOOTH_TAU = 0.03;
-// The trace's motion, at any refresh rate, as a 240 Hz display shows it: a frame longer than
-// 1/SUBSTEP_HZ draws the curve once per 1/SUBSTEP_HZ of it, at the positions the stroke smoothing
-// above passes through in between, instead of once where it ends up. A real beam draws all the way
-// through, so a fast move (a transient's rise) leaves a continuous smear; one pass per frame left
-// it as separate copies a frame apart, a quarter as many at 60 Hz, each its own sharp line. The
-// passes share the frame's dose, weighted for the decay between them (`substepWeights`), so the
-// brightness stays what the frame-mean present (phosphor.ts, GLSL_FRAME_MEAN) calibrates.
-// At most SUBSTEP_MAX of them: 8 covers a 30 fps cap; a stall's long frame gets no more.
-const SUBSTEP_HZ = 240;
-const SUBSTEP_MAX = 8;
+// The GPU draws that motion itself: each piece of the curve swept from where the frame starts to where
+// it ends, as one smear (phosphor.ts's `addSweeps`, as TimeScope's eased trace). A real beam draws
+// all the way through, so a transient's rise leaves a continuous smear at any refresh rate. It used
+// to be drawn as one copy per 1/240 s, so a single one a frame at 240 Hz: a 20 dB rise left a stack of
+// separate lines, further apart the bigger the window. Against 32 copies per 1/240 s the sweep is within about 1%
+// rms, the old passes 9-19% on moving content (harness, 240 and 60 Hz, up to 2560 px wide,
+// 2026-12-12).
+//
+// What is eased is the finished curve, sampled on a fixed grid (spline.ts's `sampleSmooth`), not the
+// bins it runs through: that's linear, so each frame starts exactly on the shape the last one ended on.
+//
+// A long frame is swept in stretches of 1/SWEEP_HZ, for the light that fades meanwhile
+// (`substepWeights`); at most SWEEP_MAX of them: 8 covers a 30 fps cap.
+const SWEEP_HZ = 240;
+const SWEEP_MAX = 8;
+// The grid's pitch, in line widths: the curve is straight, and `addSweeps` draws it upright-edged,
+// within one piece. Finer gains nothing visible (harness: 0.4 measures the same on a transient), and costs
+// fill rate on a big screen.
+const SWEEP_PIECE_WIDTHS = 0.75;
 
 // Same fixed dBFS scale as EqChart's spectrum backdrop — consistent reading between the
 // Eq pane's backdrop and this standalone analyzer.
@@ -662,7 +669,7 @@ export function SpectrumScope({
     // Whether the cursor label was showing last frame — same one-shot-hide idea as `hadPeak`, so
     // leaving the tube doesn't need a per-frame DOM write to keep confirming it's still hidden.
     let cursorShown = false;
-    // Reused per-point scratch buffers for the trace (see `traceSmooth`) — resized, never
+    // Reused per-point scratch buffers for the trace (see `sampleSmooth`) — resized, never
     // reallocated fresh each frame, matching TimeScope's `magScratch` pattern.
     let xScratch = new Float64Array(0);
     let yScratch = new Float64Array(0);
@@ -681,15 +688,16 @@ export function SpectrumScope({
     // cageq-monitor), pScratch is "what is the actual level right here" (correct for an isolated
     // tone, noisier as a *shape* for broadband content — exactly why it's never the thing stroked).
     let pScratch = new Float64Array(0);
-    // Exponentially-smoothed copy of yScratch actually drawn — see the render loop's own comment
-    // (the window-drag stutter fix). NaN marks "not yet initialized" so a fresh bin snaps straight
-    // to target instead of animating in from zero.
-    let yScratchSmooth = new Float64Array(0).fill(NaN);
-    // The tessellated curve for the GPU trace — see `tessellateSmooth` — and its pieces as
-    // `addSegments` segments (x0, y0, x1, y1, alpha each). Grown, never shrunk.
-    let tessScratch = new Float32Array(0);
-    let segData = new Float32Array(0);
-    const passWeights = new Float64Array(SUBSTEP_MAX); // substepWeights' output, reused
+    // The curve's heights on the sweep's grid (SWEEP_PIECE_WIDTHS): the target's, and the eased ones
+    // actually drawn — see STROKE_SMOOTH_TAU. `easeFor`: the canvas height and grid size `easeY` is
+    // valid for; on others it snaps to the target instead of animating in.
+    let targetY = new Float64Array(0);
+    let easeY = new Float64Array(0);
+    let easeFor = "";
+    // The GPU trace's pieces and stretches (phosphor.ts's TraceSweeps), reused.
+    let sweepData = new Float32Array(0);
+    const sweepSteps = new Float32Array(3 * SWEEP_MAX);
+    const sweepWeights = new Float64Array(SWEEP_MAX); // substepWeights' output
 
     const frameDue = frameGate(); // the optional frame-rate cap (frameLimit.ts)
     const render = (ts: number) => {
@@ -757,9 +765,6 @@ export function SpectrumScope({
           yScratch = new Float64Array(n);
           vScratch = new Float64Array(n);
           pScratch = new Float64Array(n);
-          const grown = new Float64Array(n).fill(NaN);
-          grown.set(yScratchSmooth); // preserve already-settled bins; new ones start at NaN (unset)
-          yScratchSmooth = grown;
         }
         // One point per bin, no deduplication — see `hermiteTangent`'s doc for why that's safe now:
         // the backend's Gaussian reduction essentially never produces two adjacent bins with the
@@ -793,51 +798,62 @@ export function SpectrumScope({
           xScratch[i] = (i / (n - 1)) * W;
           yScratch[i] = plotBot - frac * (plotBot - plotTop);
         }
-        // Light exponential smoothing toward the raw target — see STROKE_SMOOTH_TAU's own doc for why
-        // (the window-drag stutter fix). NaN (unset, a fresh bin) snaps straight to target instead of
-        // animating in from zero. Stepped once per pass (SUBSTEP_HZ): an exponential composes, so
-        // the passes together land exactly where one step over the whole frame would.
-        const passes = ctx ? 1 : Math.max(1, Math.min(SUBSTEP_MAX, Math.round(dt * SUBSTEP_HZ)));
-        const smoothStep = (h: number) => {
-          const smoothK = Math.exp(-h / STROKE_SMOOTH_TAU);
-          for (let i = 0; i < n; i++) {
-            yScratchSmooth[i] = Number.isNaN(yScratchSmooth[i]) ? yScratch[i] : yScratch[i] + (yScratchSmooth[i] - yScratch[i]) * smoothK;
+        // The target curve on the sweep's grid, and the eased one it's drawn from (STROKE_SMOOTH_TAU,
+        // the window-drag stutter fix).
+        const per = Math.max(1, Math.ceil(W / (n - 1) / (SWEEP_PIECE_WIDTHS * lineWidth)));
+        const count = (n - 1) * per;
+        if (targetY.length < count + 1) {
+          targetY = new Float64Array(count + 1);
+          easeY = new Float64Array(count + 1);
+          easeFor = "";
+        }
+        sampleSmooth(xScratch, yScratch, n, per, targetY);
+        const easeKey = `${H}|${count}`;
+        if (easeFor !== easeKey) {
+          easeFor = easeKey;
+          easeY.set(targetY.subarray(0, count + 1));
+        }
+        const dx = W / count;
+        if (!ctx) {
+          if (sweepData.length < 6 * count) sweepData = new Float32Array(6 * count);
+          let moved = 0; // the furthest any point still has to go, px
+          for (let i = 0, o = 0; i < count; i++, o += 6) {
+            sweepData[o] = easeY[i];
+            sweepData[o + 1] = easeY[i + 1];
+            sweepData[o + 2] = targetY[i];
+            sweepData[o + 3] = targetY[i + 1];
+            sweepData[o + 4] = i * dx;
+            sweepData[o + 5] = (i + 1) * dx;
+            moved = Math.max(moved, Math.abs(easeY[i] - targetY[i]));
           }
-        };
-        if (passes === 1) smoothStep(dt);
-        // n >= 2 already guaranteed by the outer `if`.
+          // Standing still, one stretch does.
+          const stretches = moved < 0.5 ? 1 : Math.max(1, Math.min(SWEEP_MAX, Math.round(dt * SWEEP_HZ)));
+          const h = dt / stretches;
+          substepWeights(stretches, h, p.trailTau, sweepWeights);
+          for (let i = 0; i < stretches; i++) {
+            sweepSteps[3 * i] = Math.exp((-i * h) / STROKE_SMOOTH_TAU);
+            sweepSteps[3 * i + 1] = Math.exp((-(i + 1) * h) / STROKE_SMOOTH_TAU);
+            sweepSteps[3 * i + 2] = p.glow * SWEEP_ENERGY * sweepWeights[i];
+          }
+          // `dim` 1: the beam crosses the frequency axis at a constant rate (see SWEEP_ENERGY).
+          phos.addSweeps!({
+            data: sweepData,
+            count,
+            steps: sweepSteps,
+            stepCount: stretches,
+            dwell: 1 + STROKE_SMOOTH_TAU / p.trailTau,
+            width: lineWidth,
+            dim: 1,
+            rgb: [ar, ag, ab],
+          });
+        }
+        const k = Math.exp(-dt / STROKE_SMOOTH_TAU);
+        for (let i = 0; i <= count; i++) easeY[i] = targetY[i] + (easeY[i] - targetY[i]) * k;
         if (ctx) {
           ctx.beginPath();
-          traceSmooth(ctx, xScratch, yScratchSmooth, n);
+          ctx.moveTo(0, easeY[0]);
+          for (let i = 1; i <= count; i++) ctx.lineTo(i * dx, easeY[i]);
           ctx.stroke();
-        } else {
-          const cap = tessellatedCapacity(n);
-          if (tessScratch.length < cap * 2) tessScratch = new Float32Array(cap * 2);
-          if (segData.length < cap * 5 * passes) segData = new Float32Array(cap * 5 * passes);
-          const h = dt / passes;
-          if (passes > 1) substepWeights(passes, h, p.trailTau, passWeights);
-          // The beam sweeps the frequency axis at a constant rate (see SWEEP_ENERGY): each piece
-          // of the curve gets the energy of the width it spans, spread over its own length.
-          let segCount = 0;
-          for (let pass = 0; pass < passes; pass++) {
-            if (passes > 1) smoothStep(h);
-            const count = tessellateSmooth(xScratch, yScratchSmooth, n, tessScratch);
-            const perPx = p.glow * SWEEP_ENERGY * (passes > 1 ? passWeights[pass] : 1);
-            for (let k = 0; k < count - 1; k++) {
-              const x0 = tessScratch[2 * k];
-              const y0 = tessScratch[2 * k + 1];
-              const x1 = tessScratch[2 * k + 2];
-              const y1 = tessScratch[2 * k + 3];
-              const len = Math.hypot(x1 - x0, y1 - y0);
-              const o = 5 * segCount++;
-              segData[o] = x0;
-              segData[o + 1] = y0;
-              segData[o + 2] = len < MIN_SEG_PX ? x0 + MIN_SEG_PX : x1;
-              segData[o + 3] = y1;
-              segData[o + 4] = (perPx * (x1 - x0)) / Math.max(MIN_SEG_PX, len);
-            }
-          }
-          phos.addSegments!({ data: segData, count: segCount, width: lineWidth, rgb: [ar, ag, ab], round: true });
         }
 
         // Peak crosses: recomputed and redrawn every frame (not throttled — see below), so they
@@ -994,7 +1010,7 @@ export function SpectrumScope({
 
         if (!snapped && n >= 2 && s && s.signal) {
           // Linear interpolation between the two bins straddling the cursor — reads the underlying
-          // data directly rather than the cosmetically-smoothed spline drawn through it (`traceSmooth`),
+          // data directly rather than the cosmetically-smoothed spline drawn through it (`sampleSmooth`),
           // which is the right choice for a readout: the spline's only job is to look good between
           // points, not to claim sub-bin structure the data itself doesn't have. pScratch, not
           // vScratch: the true (undiluted) linear-FFT level at the cursor, not the density-
