@@ -1,4 +1,11 @@
-A test beep for checking sound against picture, smoother motion on the oscilloscope, and a fix for a
+Smoother motion on the spectrum analyzer.
+The notes for 0.23.0 are below.
+
+- **Improved:** the spectrum analyzer draws its motion as one continuous smear, as the oscilloscope has
+  since 0.23.0. Before, a fast rise or fall left a stack of separate lines, further apart the bigger
+  the window. Fast moves look softer for it; steady parts look the same.
+
+**0.23.0:** A test beep for checking sound against picture, smoother motion on the oscilloscope, and a fix for a
 slot switch that could leave the wrong correction playing.
 
 - **New:** the test-tone generator has an A/V sync beep: a short beep every second (adjustable) over a
