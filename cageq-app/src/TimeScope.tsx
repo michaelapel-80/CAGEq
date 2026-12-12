@@ -330,6 +330,7 @@ export function TimeScope({
     const inWorker = (ring: ArrayBuffer) => {
       const { peakCv, trailCv } = makeCanvases();
       const worker = new Worker(new URL("./timeScopeWorker.ts", import.meta.url), { type: "module" });
+      stop = () => worker.terminate(); // until it's set up below: should that throw, `onPage` stops it
       const trail = trailCv.transferControlToOffscreen();
       const peak = peakCv.transferControlToOffscreen();
       const init: TimeScopeWorkerIn = { type: "init", trail, peak, ring, accent, frameCap: frameCap(), state: state() };
@@ -360,8 +361,13 @@ export function TimeScope({
     else
       void workerRing("scope").then((ring) => {
         if (!active) return;
-        if (ring) inWorker(ring);
-        else onPage();
+        if (!ring) return onPage();
+        try {
+          inWorker(ring);
+        } catch (e) {
+          console.warn(`[TimeScope] render worker: ${String(e)}; drawing on the page instead`);
+          onPage();
+        }
       });
     return () => {
       active = false;

@@ -103,6 +103,9 @@ struct Ring {
     slots: u32,
     slot_bytes: usize,
     written: u32,
+    /// Whether the page itself was handed it. One created for a render worker only (or whose last
+    /// post to the page failed) doesn't stand in for the page's `Channel` (see `has`).
+    page: bool,
     // Dropped (released) only on the main thread: `drop_webview` and `create` both run there.
     buffer: Keep,
 }
@@ -182,9 +185,9 @@ impl SharedStreams {
         }
     }
 
-    /// Whether `label` has a ring for `stream` — its `Channel` is then left unsent.
+    /// Whether `label`'s page reads `stream` from a ring — its `Channel` is then left unsent.
     pub fn has(&self, label: &str, stream: Stream) -> bool {
-        self.0.lock().is_ok_and(|r| r.contains_key(&(label.to_string(), stream)))
+        self.0.lock().is_ok_and(|r| r.get(&(label.to_string(), stream)).is_some_and(|ring| ring.page))
     }
 }
 
@@ -272,9 +275,15 @@ pub fn create(shared: &SharedStreams, label: &str, stream: Stream, target: &str,
             .map_err(|e| err("webview", e))?;
         let existing = shared.0.lock().ok().and_then(|rings| rings.get(&key).map(|r| r.buffer.0.clone()));
         if let Some(buffer) = existing {
-            return core
-                .PostSharedBufferToScript(&buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &data)
-                .map_err(|e| err("post", e));
+            let posted = core.PostSharedBufferToScript(&buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &data);
+            // A page that couldn't be handed it takes its `Channel`, which has to be sent to then. The
+            // ring stays: a render worker may be reading it.
+            if target == "page" {
+                if let Some(ring) = shared.0.lock().ok().as_mut().and_then(|rings| rings.get_mut(&key)) {
+                    ring.page = posted.is_ok();
+                }
+            }
+            return posted.map_err(|e| err("post", e));
         }
         let env: ICoreWebView2Environment12 = pw.environment().cast().map_err(|e| err("environment", e))?;
         let buffer = env.CreateSharedBuffer(size as u64).map_err(|e| err("create", e))?;
@@ -290,7 +299,7 @@ pub fn create(shared: &SharedStreams, label: &str, stream: Stream, target: &str,
         (ptr.add(12) as *mut u32).write(slot_bytes as u32);
         // In the map before the page sees it, so the first update after can't be missed.
         if let Ok(mut rings) = shared.0.lock() {
-            rings.insert(key.clone(), Ring { ptr, slots, slot_bytes, written: 0, buffer: Keep(buffer.clone()) });
+            rings.insert(key.clone(), Ring { ptr, slots, slot_bytes, written: 0, page: target == "page", buffer: Keep(buffer.clone()) });
         }
         if let Err(e) = core.PostSharedBufferToScript(&buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY, &data) {
             if let Ok(mut rings) = shared.0.lock() {

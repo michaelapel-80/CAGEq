@@ -67,17 +67,22 @@ self.onmessage = async (e: MessageEvent<TimeScopeWorkerIn>) => {
   } catch (err) {
     return post({ type: "failed", why: `biquad module: ${String(err)}` });
   }
-  renderer = startTimeScopeRender(
-    {
-      trail: m.trail,
-      peak: m.peak,
-      take: (now) => reader.take(now),
-      accent: m.accent,
-      frameDue: frameGateWith(() => cap),
-      warn: (text) => post({ type: "warn", text }),
-    },
-    { ...m.state, ...pending },
-  );
+  try {
+    renderer = startTimeScopeRender(
+      {
+        trail: m.trail,
+        peak: m.peak,
+        take: (now) => reader.take(now),
+        accent: m.accent,
+        frameDue: frameGateWith(() => cap),
+        warn: (text) => post({ type: "warn", text }),
+      },
+      { ...m.state, ...pending },
+    );
+  } catch (err) {
+    // Reported here: in an async handler it's a rejection, which the page's `onerror` never sees.
+    return post({ type: "failed", why: String(err) });
+  }
   pending = {};
   if (!renderer) post({ type: "failed", why: "no drawing context on the transferred canvases" });
 };

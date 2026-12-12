@@ -101,7 +101,7 @@ impl TestSignalState {
     /// Stop the signal if `owner` holds the slot (any signal for `None`). Returns whether it did.
     fn stop(&self, app: &tauri::AppHandle, owner: Option<SignalOwner>) -> Result<bool, String> {
         let mut guard = self.0.lock().map_err(|e| e.to_string())?;
-        if !matches!(guard.as_ref(), Some((held, _)) if owner.map_or(true, |o| o == *held)) {
+        if !matches!(guard.as_ref(), Some((held, _)) if owner.is_none_or(|o| o == *held)) {
             return Ok(false);
         }
         if let Some((_, existing)) = guard.take() {

@@ -75,8 +75,8 @@ const DEFAULTS: Params = {
   tilt: "rta",
 };
 // The Canvas 2D fallback still draws encoded values, as before linear light: scaled back by the
-// factor glow's default moved by (0.2 -> 0.12), so it keeps the look it had.
-const FALLBACK_GLOW_SCALE = 0.2 / 0.12;
+// factor glow's default has moved by since its 0.2, so it keeps the look it had.
+const FALLBACK_GLOW_SCALE = 0.2 / DEFAULTS.glow;
 // Stored settings from before linear light (v1): glow, bloom and haze meant something else there
 // (encoded values, a thresholded bloom), so they take the new defaults. Version 2: contrast
 // relative to the trace's colour — linear-light settings (v1) brought along by

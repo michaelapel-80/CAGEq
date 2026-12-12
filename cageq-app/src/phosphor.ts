@@ -1720,10 +1720,12 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
         gl.enable(gl.BLEND); // as addSegments: alpha adds, the colour is written
         gl.blendFuncSeparate(gl.ONE, gl.ZERO, gl.ONE, gl.ONE);
         for (let i = 0; i < sw.stepCount; i++) {
-          const from = sw.steps[3 * i];
-          const to = sw.steps[3 * i + 1];
+          // Kept clear of 0, which the shader raises to a negative power: after a long frame at a
+          // short ease so little is left that the GPU may round it down to that.
+          const from = Math.max(1e-6, sw.steps[3 * i]);
+          const to = Math.max(1e-6, sw.steps[3 * i + 1]);
           // Normalised so the stretch's light sums to its brightness (the mean of left^-dwell is 1).
-          const q = from - to > 1e-4 && to > 0 ? sw.dwell : 0;
+          const q = from - to > 1e-4 ? sw.dwell : 0;
           const mean = q === 0 ? 1 : Math.abs(q - 1) < 1e-3 ? Math.log(from / to) / (from - to) : (to ** (1 - q) - from ** (1 - q)) / ((q - 1) * (from - to));
           gl.uniform1f(sweepU.from, from);
           gl.uniform1f(sweepU.to, to);

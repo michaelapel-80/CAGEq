@@ -907,6 +907,11 @@ function App() {
     getVersion().then(setAppVersion).catch(() => {});
   }, []);
   const [activeSlot, setActiveSlot] = useState<SlotName>("A");
+  // The slot asked for last, which `activeSlot` follows later: after the writes a switch waits for,
+  // and then as a transition. `switchSlot` goes by this one, or a switch back in between was taken
+  // for the slot already shown and dropped.
+  const requestedSlotRef = useRef<SlotName>("A");
+  const enteredSlotRef = useRef<SlotName>("A"); // the slot `switchSlot` last really went to
   // Drop a stale cross-view highlight when the underlying band list changes out from under a
   // still pointer (stage tab switch, slot change) — no pointerleave fires in that case.
   useEffect(() => setHoverBand(null), [activeStage, activeSlot]);
@@ -1037,6 +1042,7 @@ function App() {
         if (resume?.slots) {
           setSlotInputs({ A: resume.slots.A ?? null, B: resume.slots.B ?? null });
           setActiveSlot(activeSlotName);
+          requestedSlotRef.current = enteredSlotRef.current = activeSlotName;
         }
         if (resume?.slotPreset) setSlotPreset({ A: resume.slotPreset.A ?? null, B: resume.slotPreset.B ?? null });
         if (resume?.activeStage) setActiveStage(resume.activeStage); // else stays "fit"
@@ -1205,7 +1211,7 @@ function App() {
       setTargetCurve(null);
       return;
     }
-    const key = `${measurementPath} ${targetPath}`;
+    const key = `${measurementPath}\n${targetPath}`;
     const cached = curveCache.current.get(key);
     if (cached) {
       setRawCurve(cached.raw);
@@ -1718,10 +1724,14 @@ function App() {
   // previous session but not yet fitted this session is re-fitted on first switch; an
   // empty A/B just becomes the editable target.
   async function switchSlot(slot: SlotName) {
-    if (slot === activeSlot) return;
+    if (slot === requestedSlotRef.current) return;
+    requestedSlotRef.current = slot;
     // A drag's last write for the slot being left lands before the switch, not after it (where it
     // made the old slot's correction the written one again, and showed it labelled as the new).
     await settleApplies();
+    if (requestedSlotRef.current !== slot) return; // switched on again meanwhile
+    // Back before it was ever left: its controls still hold everything, edits in flight included.
+    if (enteredSlotRef.current === slot) return;
     // Leaving a soloed slot: restore its *normal* cascade first (the backend slot cache is soloed),
     // so switching back later re-writes the real correction, not the solo.
     if (soloRef.current) {
@@ -1740,6 +1750,7 @@ function App() {
     // The controls follow as a transition, so React renders them in a task of their own after
     // this one has sent the switch: in the key's own task the render (~3 ms) plus the send held
     // the main thread past a 240 Hz frame, and the scopes, drawn on it, visibly skipped one.
+    enteredSlotRef.current = slot;
     startTransition(() => {
       setActiveSlot(slot);
       if (s) {
@@ -1760,10 +1771,15 @@ function App() {
           try {
             setError("");
             setApplying(true);
-            setResult(await writeFit(slot, s, dev));
+            // In flight like any other write, so a switch away waits for it: landing after that
+            // one, it made this slot the one playing again under the other's controls.
+            inFlight.current = true;
+            const applied = await writeFit(slot, s, dev);
+            if (requestedSlotRef.current === slot) setResult(applied);
           } catch (e) {
             setError(String(e));
           } finally {
+            inFlight.current = false;
             setApplying(false);
           }
           return;
@@ -1801,6 +1817,7 @@ function App() {
       setSlotPreset((prev) => ({ ...prev, [to]: prev[from] })); // carry the source's preset attribution
       setHydrated((prev) => ({ ...prev, [to]: true }));
       setActiveSlot(to);
+      requestedSlotRef.current = enteredSlotRef.current = to;
       setQuery(src.model);
       setMeasurementPath(src.measurementPath);
       setTargetPath(src.targetPath);
@@ -2494,7 +2511,9 @@ function App() {
         else undo();
         return;
       }
-      // Plain-letter slot/loudness shortcuts: suppressed whenever any form field has focus.
+      // Plain-letter slot/loudness shortcuts: not Ctrl+A and the like, and suppressed whenever any
+      // form field has focus.
+      if (mod || e.altKey) return;
       if (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return;
       if (e.key === "a") switchSlot("A");
       else if (e.key === "s") switchSlot("B");
