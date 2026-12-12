@@ -62,7 +62,7 @@ type Params = {
 const DEFAULTS: Params = {
   trailTau: 0.1,
   tail: 3,
-  glow: 0.12,
+  glow: 0.16,
   bloom: 0.3,
   haze: 0.4,
   saturation: 2.0,
