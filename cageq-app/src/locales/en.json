@@ -294,6 +294,7 @@
       "Fm": "FM (frequency modulation)",
       "Pink": "Pink noise",
       "White": "White noise",
+      "Sync": "A/V sync beep",
       "Isp": "ISP torture (true-peak over)",
       "Isp16": "ISP torture, 16-sample (harder)"
     },
@@ -312,6 +313,8 @@
     "fmCarrier": "Carrier frequency",
     "fmMod": "Modulator frequency",
     "fmDeviation": "Deviation",
+    "syncInterval": "Interval",
+    "syncHint": "A short beep over a quiet tone, which keeps the oscilloscope's trigger locked. The level meter, vectorscope and oscilloscope should jump as you hear it. If the sound comes later, the output adds delay Windows doesn't know about, as Bluetooth often does. The spectrum always trails by about a tenth of a second, more with a longer window.",
     "level": "Level",
     "ceiling": "ceiling {{db}} dBFS",
     "device": "Output device",

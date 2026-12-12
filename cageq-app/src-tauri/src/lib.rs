@@ -1225,6 +1225,10 @@ fn start_test_generator(req: GeneratorRequest, app: tauri::AppHandle, state: Sta
             mod_hz: mod_hz.clamp(0.1, 20_000.0),
             deviation_hz: deviation_hz.clamp(0.0, 20_000.0),
         },
+        // Mirrors the window's own field bounds.
+        Signal::Sync { interval_secs } => Signal::Sync {
+            interval_secs: if interval_secs.is_finite() { interval_secs.clamp(0.5, 10.0) } else { 1.0 },
+        },
         other => other,
     };
     let level_ceil_dbfs: f32 = if req.unsafe_mode { 0.0 } else { SAFE_PLAYBACK_CEILING_DBFS };

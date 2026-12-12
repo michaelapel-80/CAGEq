@@ -294,6 +294,7 @@
       "Fm": "FM (Frequenzmodulation)",
       "Pink": "Rosa Rauschen",
       "White": "Weißes Rauschen",
+      "Sync": "A/V-Sync-Piepton",
       "Isp": "ISP-Torturetest (True-Peak-Über)",
       "Isp16": "ISP-Torturetest, 16 Samples (härter)"
     },
@@ -312,6 +313,8 @@
     "fmCarrier": "Trägerfrequenz",
     "fmMod": "Modulationsfrequenz",
     "fmDeviation": "Hub",
+    "syncInterval": "Abstand",
+    "syncHint": "Ein kurzer Piepton über einem leisen Dauerton, der den Trigger des Oszilloskops eingerastet hält. Pegelanzeige, Vektorskop und Oszilloskop sollten ausschlagen, wenn du ihn hörst. Kommt der Ton später, fügt die Ausgabe eine Verzögerung hinzu, von der Windows nichts weiß, wie oft bei Bluetooth. Das Spektrum hinkt immer etwa eine Zehntelsekunde hinterher, bei längerem Fenster mehr.",
     "level": "Pegel",
     "ceiling": "Obergrenze {{db}} dBFS",
     "device": "Ausgabegerät",

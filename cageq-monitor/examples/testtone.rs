@@ -103,6 +103,9 @@
 //! Nyquist-adjacent cutoff, and nothing else — `--pulse 220` should show *every* harmonic at close
 //! to equal amplitude out to roughly the duty cycle's own reciprocal, then rolling off.
 //!
+//! `--sync <interval_secs>` beeps every that many seconds over a quiet tone, for checking sound
+//! against picture — see `signal::sync_sample`.
+//!
 //! `--rate <hz>` forces a *source* rate different from the device's — Windows' shared-mode
 //! resampler (AUTOCONVERT) then converts it up/down to the device rate, so any resampling images/
 //! aliasing show up in the loopback spectrum. Pair with a tone flag and a Dry slot to isolate it.
@@ -151,7 +154,7 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cageq_monitor::signal::{
-        am_sample, build_wavetable, chirp_phase, fm_phase, poison_override, wavetable_sample, wavetable_step,
+        am_sample, build_wavetable, chirp_phase, fm_phase, poison_override, sync_sample, wavetable_sample, wavetable_step,
         ISP16_MAX_OVER_DB, ISP_MAX_OVER_DB, PinkNoise, Signal, Waveform,
     };
     use std::time::Duration;
@@ -175,7 +178,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // erroring.
         let mut set_signal = |sig: Signal| -> Result<(), Box<dyn std::error::Error>> {
             if signal.is_some() {
-                return Err("only one of --sine/--square/--triangle/--sawtooth/--pulse/--pink/--white/--isp/--isp16/--chirp-log/--chirp-linear/--am/--fm/--poison may be given".into());
+                return Err("only one of --sine/--square/--triangle/--sawtooth/--pulse/--pink/--white/--isp/--isp16/--chirp-log/--chirp-linear/--am/--fm/--sync/--poison may be given".into());
             }
             signal = Some(sig);
             Ok(())
@@ -212,6 +215,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mod_hz: args.next().ok_or("--fm needs <carrier_hz> <mod_hz> <deviation_hz>")?.parse()?,
                 deviation_hz: args.next().ok_or("--fm needs <carrier_hz> <mod_hz> <deviation_hz>")?.parse()?,
             })?,
+            "--sync" => {
+                let interval_secs: f64 = args.next().ok_or("--sync needs an interval in seconds (0.5..=10)")?.parse()?;
+                set_signal(Signal::Sync { interval_secs: interval_secs.clamp(0.5, 10.0) })?
+            }
             "--poison" => {
                 let carrier_hz: f64 = args.next().ok_or("--poison needs <carrier_hz> <interval_ms>")?.parse()?;
                 let interval_ms: f64 = args.next().ok_or("--poison needs <carrier_hz> <interval_ms>")?.parse()?;
@@ -231,7 +238,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // (0 dBFS) torture test. Opt-in and deliberate — mind your ears and gear.
             "--unsafe" => unsafe_mode = true,
             "-h" | "--help" => {
-                eprintln!("usage: testtone [--sine|--square|--triangle|--sawtooth|--pulse <hz>] [--pink|--white] [--isp|--isp16 <db-over> --unsafe] [--chirp-log|--chirp-linear <f0> <f1> <seconds>] [--am <carrier_hz> <mod_hz> <depth>] [--fm <carrier_hz> <mod_hz> <deviation_hz>] [--poison <carrier_hz> <interval_ms> --unsafe] [--level <dbfs>] [--rate <hz>] [--seconds <n>] [--device <name-substr>] [--unsafe]");
+                eprintln!("usage: testtone [--sine|--square|--triangle|--sawtooth|--pulse <hz>] [--pink|--white] [--isp|--isp16 <db-over> --unsafe] [--chirp-log|--chirp-linear <f0> <f1> <seconds>] [--am <carrier_hz> <mod_hz> <depth>] [--fm <carrier_hz> <mod_hz> <deviation_hz>] [--sync <interval_secs>] [--poison <carrier_hz> <interval_ms> --unsafe] [--level <dbfs>] [--rate <hz>] [--seconds <n>] [--device <name-substr>] [--unsafe]");
                 return Ok(());
             }
             other => return Err(format!("unknown arg: {other}").into()),
@@ -394,6 +401,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Signal::Am { carrier_hz, mod_hz, depth } => eprintln!(
             "[testtone] AM: {carrier_hz} Hz carrier, {mod_hz} Hz modulator, depth {depth} @ {level_dbfs} dBFS, source {rate} Hz / {channels} ch{resample}"
         ),
+        Signal::Sync { interval_secs } => eprintln!(
+            "[testtone] A/V sync beep every {interval_secs} s @ {level_dbfs} dBFS, source {rate} Hz / {channels} ch{resample}"
+        ),
         Signal::Fm { carrier_hz, mod_hz, deviation_hz } => eprintln!(
             "[testtone] FM: {carrier_hz} Hz carrier, {mod_hz} Hz modulator, ±{deviation_hz} Hz deviation @ {level_dbfs} dBFS, source {rate} Hz / {channels} ch{resample}"
         ),
@@ -492,6 +502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let t = frame as f64 / rate as f64;
                     fm_phase(carrier_hz, mod_hz, deviation_hz, t).sin() as f32 * gain
                 }
+                Signal::Sync { interval_secs } => sync_sample(interval_secs, rate, frame) as f32 * gain,
                 Signal::Poison { carrier_hz, .. } => {
                     let t = frame as f64 / rate as f64;
                     (std::f64::consts::TAU * carrier_hz * t).sin() as f32 * gain

@@ -16,7 +16,8 @@ type Signal =
   | { kind: "Isp16"; db_over: number }
   | { kind: "Chirp"; f0: number; f1: number; duration_secs: number; log: boolean }
   | { kind: "Am"; carrier_hz: number; mod_hz: number; depth: number }
-  | { kind: "Fm"; carrier_hz: number; mod_hz: number; deviation_hz: number };
+  | { kind: "Fm"; carrier_hz: number; mod_hz: number; deviation_hz: number }
+  | { kind: "Sync"; interval_secs: number };
 type GeneratorRequest = {
   device: string | null;
   signal: Signal;
@@ -33,13 +34,13 @@ type ResumeDeviceOnly = { deviceId?: string } | null;
 
 // The one flat selection the UI offers — mirrors testtone.rs's mutually-exclusive CLI flags
 // (--sine/--square/--triangle/--sawtooth/--pulse/--chirp-log/--chirp-linear/--am/--fm/--pink/
-// --white/--isp/--isp16) as one dropdown instead of a signal-kind selector plus a separate waveform-shape
+// --white/--sync/--isp/--isp16) as one dropdown instead of a signal-kind selector plus a separate waveform-shape
 // sub-selector. "Chirp" covers both --chirp-log/--chirp-linear — log vs. linear is its own field
 // below, the same way Tone's five shapes are flattened into SELECTIONS but a shape's own params
 // (hz) live in a conditional block rather than the dropdown.
-type Selected = Waveform | "Chirp" | "Am" | "Fm" | "Pink" | "White" | "Isp" | "Isp16";
+type Selected = Waveform | "Chirp" | "Am" | "Fm" | "Pink" | "White" | "Sync" | "Isp" | "Isp16";
 const TONE_WAVEFORMS: Waveform[] = ["Sine", "Square", "Triangle", "Sawtooth", "Pulse"];
-const SELECTIONS: Selected[] = [...TONE_WAVEFORMS, "Chirp", "Am", "Fm", "Pink", "White", "Isp", "Isp16"];
+const SELECTIONS: Selected[] = [...TONE_WAVEFORMS, "Chirp", "Am", "Fm", "Pink", "White", "Sync", "Isp", "Isp16"];
 function isToneWaveform(s: Selected): s is Waveform {
   return (TONE_WAVEFORMS as Selected[]).includes(s);
 }
@@ -77,6 +78,7 @@ export function ToneWindow() {
   const [fmCarrier, setFmCarrier] = useState(1000);
   const [fmMod, setFmMod] = useState(5);
   const [fmDeviation, setFmDeviation] = useState(200);
+  const [syncInterval, setSyncInterval] = useState(1);
   const [levelDbfs, setLevelDbfs] = useState(-20);
   const [unsafeMode, setUnsafeMode] = useState(false);
   const [rateOverride, setRateOverride] = useState<string>("");
@@ -155,7 +157,9 @@ export function ToneWindow() {
             ? { kind: "Am", carrier_hz: amCarrier, mod_hz: amMod, depth: amDepth }
             : selected === "Fm"
               ? { kind: "Fm", carrier_hz: fmCarrier, mod_hz: fmMod, deviation_hz: fmDeviation }
-              : { kind: selected };
+              : selected === "Sync"
+                ? { kind: "Sync", interval_secs: syncInterval }
+                : { kind: selected };
     const req: GeneratorRequest = {
       device: deviceId || null,
       signal,
@@ -386,6 +390,29 @@ export function ToneWindow() {
             />
             Hz
           </label>
+        </>
+      )}
+
+      {selected === "Sync" && (
+        <>
+          <label className="row">
+            {t("toneGen.syncInterval")}
+            <ScrubNumber
+              value={syncInterval}
+              onInput={setSyncInterval}
+              onCommit={setSyncInterval}
+              min={0.5}
+              max={10}
+              mode="add"
+              arrowStep={0.5}
+              decimals={1}
+              name="tone-syncInterval"
+              ariaLabel={t("toneGen.syncInterval")}
+              style={{ width: "4em" }}
+            />
+            s
+          </label>
+          <p style={{ fontSize: "0.75em", opacity: 0.7 }}>{t("toneGen.syncHint")}</p>
         </>
       )}
 

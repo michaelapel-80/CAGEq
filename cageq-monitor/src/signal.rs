@@ -146,6 +146,9 @@ pub enum Signal {
     Am { carrier_hz: f64, mod_hz: f64, depth: f64 },
     /// Frequency-modulated sine — see [`fm_phase`] for the construction.
     Fm { carrier_hz: f64, mod_hz: f64, deviation_hz: f64 },
+    /// Audio/video sync check: a short beep every `interval_secs` over a quiet tone of the same
+    /// pitch — see [`sync_sample`] for the construction.
+    Sync { interval_secs: f64 },
     /// Deliberately unsafe: an ordinary sine carrier at `carrier_hz` with a literal NaN/+Inf/-Inf
     /// sample substituted once every `every_n_frames` (cycling through the three) — a live
     /// torture test for whatever sits downstream of a shared WASAPI render endpoint, this
@@ -215,6 +218,35 @@ pub fn am_sample(carrier_hz: f64, mod_hz: f64, depth: f64, t: f64) -> f64 {
     use std::f64::consts::TAU;
     let envelope = (1.0 + depth * (TAU * mod_hz * t).sin()) / (1.0 + depth);
     envelope * (TAU * carrier_hz * t).sin()
+}
+
+/// [`Signal::Sync`]'s pitch: the usual line-up tone, and high enough to hear exactly when it starts.
+pub const SYNC_HZ: f64 = 1000.0;
+/// How long each beep lasts, s: one frame of 25 fps video, as sync beeps usually do. A one-sample
+/// click reads 67 dB below its own level on the spectrum (its window is ~171 ms); this, 9 dB.
+pub const SYNC_BEEP_SECS: f64 = 0.04;
+/// The beep's rise and fall (raised cosine), s: short enough to hear as an edge, long enough not to
+/// splatter over the whole spectrum.
+pub const SYNC_EDGE_SECS: f64 = 0.002;
+/// How far the tone between the beeps sits below them, dB. It's there for the time scope: between
+/// beeps in silence its trigger has nothing to hold on to, and the picture jumps about for the ~50 ms
+/// a beep is in view. With the tone it stays locked and only the height changes. Measured on the
+/// real trigger: the trace wandered by 88-99% of a cycle over silence, under 2% over this, at every
+/// trigger slope. At 20 dB below, the beep stood out from it too little on the spectrum.
+pub const SYNC_BED_DB: f64 = -30.0;
+
+/// One sample of [`Signal::Sync`], peak 1 in the beeps: a [`SYNC_HZ`] sine that never breaks phase,
+/// [`SYNC_BED_DB`] down except in the beeps. `frame` counts from the signal's start; the beeps begin
+/// half an interval in and then every interval, which keeps the first one clear of the start-up fade.
+/// The interval is a whole number of frames, so the beat doesn't drift.
+pub fn sync_sample(interval_secs: f64, rate: u32, frame: u64) -> f64 {
+    let rate = rate as f64;
+    let interval = ((interval_secs * rate).round() as u64).max(1);
+    let t = ((frame % interval) as f64 - (interval / 2) as f64) / rate; // since this interval's beep began
+    let edge = t.min(SYNC_BEEP_SECS - t); // distance from the nearer end, negative outside
+    let gate = 0.5 - 0.5 * (std::f64::consts::PI * (edge / SYNC_EDGE_SECS).clamp(0.0, 1.0)).cos();
+    let bed = 10f64.powf(SYNC_BED_DB / 20.0);
+    (bed + (1.0 - bed) * gate) * (std::f64::consts::TAU * SYNC_HZ * frame as f64 / rate).sin()
 }
 
 /// Instantaneous phase (radians, unwrapped — the caller applies `.sin()`) of a frequency-modulated
@@ -685,6 +717,31 @@ mod tests {
             let am = am_sample(carrier_hz, mod_hz, 0.0, t);
             let plain = (std::f64::consts::TAU * carrier_hz * t).sin();
             assert!((am - plain).abs() < 1e-9, "t={t}: am={am} plain={plain}");
+        }
+    }
+
+    /// Beeps begin exactly every interval (at any rate), last `SYNC_BEEP_SECS`, peak at 1, and the
+    /// tone between them sits `SYNC_BED_DB` down.
+    #[test]
+    fn sync_beeps_land_on_the_interval_over_a_quiet_tone() {
+        let bed = 10f64.powf(SYNC_BED_DB / 20.0);
+        for rate in [44_100u32, 48_000, 96_000] {
+            for interval_secs in [0.5, 1.0, 2.0] {
+                let interval = (interval_secs * rate as f64) as usize;
+                let x: Vec<f64> = (0..interval * 4).map(|i| sync_sample(interval_secs, rate, i as u64)).collect();
+                let peak = |from: usize, n: usize| x[from..from + n].iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let ms = rate as usize / 1000; // one cycle, rounded down
+                for k in 0..4 {
+                    let on = interval / 2 + k * interval;
+                    let end = on + (SYNC_BEEP_SECS * rate as f64) as usize;
+                    let before = peak(on - 10 * ms, 10 * ms);
+                    let after = peak(end + ms, 10 * ms);
+                    assert!(before <= bed + 1e-9 && before > bed * 0.98, "{rate}/{interval_secs}: {before} before beep {k}");
+                    assert!(after <= bed + 1e-9, "{rate}/{interval_secs}: {after} after beep {k}");
+                    let beep = peak(on + 3 * ms, end - on - 6 * ms);
+                    assert!((0.98..=1.0).contains(&beep), "{rate}/{interval_secs}: beep {k} peaks at {beep}");
+                }
+            }
         }
     }
 

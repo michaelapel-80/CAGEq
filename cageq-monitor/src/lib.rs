@@ -1019,8 +1019,8 @@ mod windows_impl {
         stop: &AtomicBool,
     ) -> Result<(), Box<dyn Error>> {
         use crate::signal::{
-            am_sample, build_wavetable, chirp_phase, fm_phase, poison_override, wavetable_sample, wavetable_step,
-            PinkNoise, Signal,
+            am_sample, build_wavetable, chirp_phase, fm_phase, poison_override, sync_sample, wavetable_sample,
+            wavetable_step, PinkNoise, Signal,
         };
 
         initialize_mta().ok()?;
@@ -1147,6 +1147,7 @@ mod windows_impl {
                         let t = frame as f64 / rate as f64;
                         fm_phase(carrier_hz, mod_hz, deviation_hz, t).sin() as f32 * gain
                     }
+                    Signal::Sync { interval_secs } => sync_sample(interval_secs, rate, frame) as f32 * gain,
                     Signal::Poison { carrier_hz, .. } => {
                         let t = frame as f64 / rate as f64;
                         (std::f64::consts::TAU * carrier_hz * t).sin() as f32 * gain
