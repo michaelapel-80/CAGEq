@@ -48,7 +48,7 @@ const DEFAULTS: Params = {
   rollMsPerDivIdx: 2, // 200 ms/div × 10 = 2 s
   // Roll's own Glow, far above the trace's: a column spreads one beam's energy over the whole height
   // the signal covers, where the triggered trace concentrates it on a line that's also drawn over
-  // itself frame after frame (persistence, easing passes).
+  // itself frame after frame (persistence).
   rollGlow: ROLL_GLOW_DEFAULT,
   triggerFilterHz: 120,
   // The 2nd-order Butterworth: locks onto the fundamental of harmonic-rich music most steadily.

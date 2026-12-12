@@ -13,9 +13,9 @@ import { frameClock } from "./frameClock";
 import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./biquad";
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector, type TriggerSlope } from "./scopeTrigger";
 import type { ScopeTake } from "./scopeClock";
-import { createPhosphor, frameDoseMult, heldDoseMult, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments } from "./phosphor";
+import { createPhosphor, frameDoseMult, heldDoseMult, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments, type TraceSweeps } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
-import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, lanczosWeights, MAX_PIECES, PIECE_PX } from "./beamPath";
+import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, lanczosWeights, LANCZOS_PHASES, MAX_PIECES, PIECE_PX } from "./beamPath";
 import type { ScopeEq } from "./Vectorscope";
 
 /** Live-tunable render parameters (see Vectorscope's identical rationale — a live panel beats a
@@ -44,7 +44,7 @@ export type Params = {
   headroom: number; // how far past the display's white the phosphor saturates (phosphor.ts's setTone) — 1 = at white
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
   speedDim: number; // how much the GPU beam dims where it moves fast — 1 = a real beam's, 0 = a drawn line's
-  ease: number; // triggered: how fast the drawn trace eases to each new picture, ms (see SUBSTEP_HZ's doc) — 0 = off
+  ease: number; // triggered: how fast the drawn trace eases to each new picture, ms (see SWEEP_HZ's doc) — 0 = off
   undistort: boolean;
   msPerDivIdx: number;
   // Off: roll mode (rollScope.ts), with its own timebase and glow.
@@ -104,18 +104,22 @@ const TRACE_HOLD_MS = 100;
 // under it; free-run doesn't ease. Far from a real CRT, which jumps per sweep, but dense content
 // reads much clearer for it.
 //
-// The in-between shapes are drawn as passes sharing the frame's dose (`substepWeights`), as
-// SpectrumScope draws its trace's: at least one per 1/SUBSTEP_HZ of the frame, and as many more as
-// it takes for no pass to move more than half the beam's width from the last (PASS_SPACING), so
-// the motion smears instead of standing as separate lines. A rate alone wasn't enough: at 240 Hz,
-// one pass a frame, a big change still left distinct lines, most of all on the pop-out's big tube
-// (the same change, more pixels). A pass is the whole trace built again (0.15-0.6 ms of CPU a
-// lane, inline to pop-out at 10 ms/div, measured), so the count is capped by its measured cost at
-// PASS_BUDGET of the frame's time, and at PASS_MAX.
-const SUBSTEP_HZ = 240;
-const PASS_SPACING = 0.5;
-const PASS_BUDGET = 0.25;
-const PASS_MAX = 16;
+// The GPU draws the motion itself: each piece of the trace swept from where the frame starts to where
+// it ends, as one smear (phosphor.ts's `addSweeps`). Easing and the path's reconstruction are both
+// linear, so every shape on the way is a mix of the frame's first shape and its target, and those two
+// curves are all that's built, however far the trace moves. It used to be drawn as up to 16 copies a
+// frame, each the whole trace built again and so capped by its CPU cost, which at 240 Hz left about
+// three: fine inline, but a full-screen pop-out moves several times as many pixels with the same thin
+// beam and needed hundreds, and showed a stack of separate lines (reported live). Against 1000 copies
+// at 4K the sweep is within 2% rms on a moving bass note, 16 copies 16%, 3 copies 36%, for less GPU
+// time than the 16 (harness, 2026-12-12).
+//
+// A long frame is swept in stretches of 1/SWEEP_HZ, for the paths that bend on the way and the light
+// that fades meanwhile (`substepWeights`); at most SWEEP_MAX of them.
+const SWEEP_HZ = 240;
+const SWEEP_MAX = 16;
+// A swept piece spans at most this many px sideways: `addSweeps` draws it upright-edged.
+const SWEEP_PIECE_DX = 1.6;
 // Peak *detection* takes the K-th largest rectified sample in the block, not the plain max and
 // not a windowed/smoothed value — a sustained tone has many samples near its own peak, one every
 // cycle for as long as it lasts, scattered across the whole block rather than adjacent; an
@@ -303,6 +307,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   // built, and either the GPU path's segments (in `segData`) or the fallback's paths.
   let heldAt = -Infinity;
   let heldSegs: TraceSegments | null = null;
+  let heldSweeps: TraceSweeps | null = null; // the same, of an eased trace
   let heldPaths: { paths: Path2D[]; width: number; style: string } | null = null;
   // Per-lane peak-hold (dBFS) and the timestamp its release may resume after — indexed to match
   // `lanes` each frame; resized (and reset) on a mode switch, since "lane 0" means something
@@ -334,9 +339,12 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   let easeR = new Float64Array(0);
   let easeN = 0;
   let easeAt = -Infinity;
-  const passWeights = new Float64Array(PASS_MAX); // substepWeights' output, reused
-  // One pass's CPU time (ms, a moving average), for the pass budget (PASS_BUDGET).
-  let passMs = 0.3;
+  const sweepWeights = new Float64Array(SWEEP_MAX); // substepWeights' output, reused
+  const sweepSteps = new Float32Array(3 * SWEEP_MAX); // TraceSweeps' steps, reused
+  // The swept path's pieces (TraceSweeps' data), and the target shape's samples, as `laneVals` holds
+  // the start's. Grown, never shrunk.
+  let sweepData = new Float32Array(0);
+  let laneTgt = new Float32Array(0);
 
   // Triggering: a circular buffer of the (possibly undistorted) display samples, plus a parallel
   // buffer of a lowpass-filtered mono trigger-detector value at the same indices — both written
@@ -677,7 +685,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         rgb: [ar, ag, ab],
       });
     } else if (isNew && dispL && dispR && dispN >= 2) {
-      // Triggered: ease toward this picture (the Ease setting) in `passes` steps, each drawn.
+      // Triggered: ease toward this picture (the Ease setting), the way there drawn as a smear.
       // Free-run, or Ease 0: the picture itself, once. The 8-bit fallback eases, in one pass.
       const easing = p.trigger && p.ease > 0;
       // The width it has inline at the design size, however much bigger the tube is on screen —
@@ -693,36 +701,25 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         easeN = dispN;
       }
       if (easing) easeAt = now;
-      let passes = 1;
-      if (easing && !ctx) {
-        // How far the trace moves this frame where it moves most, px (see SUBSTEP_HZ's doc).
-        let gap = 0;
-        for (let i = 0; i < dispN; i++) gap = Math.max(gap, Math.abs(dispL[i] - easeL[i]), Math.abs(dispR[i] - easeR[i]));
-        let amp = 0;
-        for (const ln of lanes) amp = Math.max(amp, ln.amp);
-        const moved = gap * amp * (1 - Math.exp(-dt / (p.ease / 1000)));
-        const wanted = Math.max(Math.round(dt * SUBSTEP_HZ), Math.ceil(moved / Math.max(0.5, lineWidth * PASS_SPACING)));
-        const affordable = Math.floor((PASS_BUDGET * dt * 1000) / passMs);
-        passes = Math.max(1, Math.min(PASS_MAX, wanted, affordable));
-      }
-      const h = dt / passes;
-      if (passes > 1) substepWeights(passes, h, p.trailTau, passWeights);
-      const easeK = Math.exp(-h / (p.ease / 1000));
+      const easeTau = p.ease / 1000;
       const tgtL = dispL;
       const tgtR = dispR;
-      const easeStep = () => {
+      // Moves the eased trace on by the whole frame.
+      const easeFrame = () => {
+        const k = Math.exp(-dt / easeTau);
         for (let i = 0; i < dispN; i++) {
-          easeL[i] = tgtL[i] + (easeL[i] - tgtL[i]) * easeK;
-          easeR[i] = tgtR[i] + (easeR[i] - tgtR[i]) * easeK;
+          easeL[i] = tgtL[i] + (easeL[i] - tgtL[i]) * k;
+          easeR[i] = tgtR[i] + (easeR[i] - tgtR[i]) * k;
         }
       };
-      // What the passes draw: the eased trace, or the picture itself.
+      // What is drawn: the eased trace (swept, as the frame begins), or the picture itself.
       const curL = easing ? easeL : dispL;
       const curR = easing ? easeR : dispR;
       // L/R: one path per channel/lane. Mixdown: one path, mono sum, the single full-height lane.
       const valueAt = (i: number, lane: number): number => (mode === "mix" ? (curL[i] + curR[i]) / 2 : lane === 0 ? curL[i] : curR[i]);
+      const targetAt = (i: number, lane: number): number => (mode === "mix" ? (tgtL[i] + tgtR[i]) / 2 : lane === 0 ? tgtL[i] : tgtR[i]);
       if (ctx) {
-        if (easing) easeStep();
+        if (easing) easeFrame();
         const paths = lanes.map(() => new Path2D());
         for (let lane = 0; lane < lanes.length; lane++) {
           const { cy, amp } = lanes[lane];
@@ -761,14 +758,87 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         const maxPieces = Math.min(MAX_PIECES, Math.max(DENSE_PIECES, Math.ceil(step)));
         const padded = dispN + LANCZOS_TAPS;
         if (laneVals.length < padded) laneVals = new Float32Array(padded);
+        const padAt = (k: number) => Math.min(dispN - 1, Math.max(0, k - LANCZOS_A));
         let o = 0;
-        const built = performance.now();
-        for (let pass = 0; pass < passes; pass++) {
-          if (easing) easeStep();
-          const passGlow = p.glow * (passes > 1 ? passWeights[pass] : 1);
+        if (easing) {
+          // Both shapes' paths, piece by piece on the same x (TraceSweeps' data).
+          if (laneTgt.length < padded) laneTgt = new Float32Array(padded);
+          const minPieces = Math.ceil(step / SWEEP_PIECE_DX);
+          let moved = 0; // the furthest any sample still has to go, px
           for (let lane = 0; lane < lanes.length; lane++) {
             const { cy, amp } = lanes[lane];
-            for (let k = 0; k < padded; k++) laneVals[k] = valueAt(Math.min(dispN - 1, Math.max(0, k - LANCZOS_A)), lane);
+            for (let k = 0; k < padded; k++) {
+              laneVals[k] = valueAt(padAt(k), lane);
+              laneTgt[k] = targetAt(padAt(k), lane);
+            }
+            let x0 = 0;
+            let s0 = cy - laneVals[LANCZOS_A] * amp;
+            let t0 = cy - laneTgt[LANCZOS_A] * amp;
+            for (let i = 0; i < dispN - 1; i++) {
+              const sEnd = cy - laneVals[i + 1 + LANCZOS_A] * amp;
+              const tEnd = cy - laneTgt[i + 1 + LANCZOS_A] * amp;
+              moved = Math.max(moved, Math.abs(sEnd - tEnd));
+              const rise = Math.max(Math.abs(sEnd - s0), Math.abs(tEnd - t0));
+              const want = Math.max(minPieces, Math.min(maxPieces, Math.ceil(Math.hypot(step, rise) / PIECE_PX)));
+              // A power of two, so every piece ends exactly on a row of the Lanczos table.
+              let n = 1;
+              while (n < want && n < LANCZOS_PHASES) n *= 2;
+              if (o + 6 * n > sweepData.length) {
+                const grown = new Float32Array(Math.max(2 * sweepData.length, o + 6 * n, 12 * lanes.length * dispN));
+                grown.set(sweepData.subarray(0, o));
+                sweepData = grown;
+              }
+              for (let j = 1; j <= n; j++) {
+                let s1 = sEnd;
+                let t1 = tEnd;
+                if (j < n) {
+                  const row = lanczosRow(j / n);
+                  s1 = cy - lanczosAt(laneVals, i, row) * amp;
+                  t1 = cy - lanczosAt(laneTgt, i, row) * amp;
+                }
+                const x1 = (i + j / n) * step;
+                sweepData[o] = s0;
+                sweepData[o + 1] = s1;
+                sweepData[o + 2] = t0;
+                sweepData[o + 3] = t1;
+                sweepData[o + 4] = x0;
+                sweepData[o + 5] = x1;
+                o += 6;
+                x0 = x1;
+                s0 = s1;
+                t0 = t1;
+              }
+            }
+          }
+          // Standing still, one stretch does.
+          const stretches = moved < 0.5 ? 1 : Math.min(SWEEP_MAX, Math.max(1, Math.round(dt * SWEEP_HZ)));
+          const h = dt / stretches;
+          substepWeights(stretches, h, p.trailTau, sweepWeights);
+          for (let i = 0; i < stretches; i++) {
+            sweepSteps[3 * i] = Math.exp((-i * h) / easeTau);
+            sweepSteps[3 * i + 1] = Math.exp((-(i + 1) * h) / easeTau);
+            sweepSteps[3 * i + 2] = p.glow * sweepWeights[i];
+          }
+          const sweeps: TraceSweeps = {
+            data: sweepData,
+            count: o / 6,
+            steps: sweepSteps,
+            stepCount: stretches,
+            dwell: 1 + easeTau / p.trailTau,
+            width: lineWidth,
+            dim: p.speedDim,
+            rgb: [ar, ag, ab],
+          };
+          phos.addSweeps!(sweeps);
+          easeFrame();
+          // Held, it's the shape the frame ended on, at rest.
+          const rest = sweepSteps[3 * stretches - 2];
+          heldSegs = null;
+          heldSweeps = { ...sweeps, steps: new Float32Array([rest, rest, p.glow]), stepCount: 1, reuse: true };
+        } else {
+          for (let lane = 0; lane < lanes.length; lane++) {
+            const { cy, amp } = lanes[lane];
+            for (let k = 0; k < padded; k++) laneVals[k] = valueAt(padAt(k), lane);
             let x0 = 0;
             let y0 = cy - laneVals[LANCZOS_A] * amp;
             for (let i = 0; i < dispN - 1; i++) {
@@ -776,7 +846,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
               const yEnd = cy - laneVals[i + 1 + LANCZOS_A] * amp;
               const n = Math.min(maxPieces, Math.max(1, Math.ceil(Math.hypot(step, yEnd - y0) / PIECE_PX)));
               if (o + 5 * n > segData.length) {
-                const grown = new Float32Array(Math.max(2 * segData.length, o + 5 * n, 5 * passes * lanes.length * (dispN - 1)));
+                const grown = new Float32Array(Math.max(2 * segData.length, o + 5 * n, 5 * lanes.length * (dispN - 1)));
                 grown.set(segData.subarray(0, o));
                 segData = grown;
               }
@@ -790,17 +860,17 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
                 segData[o + 2] = x1;
                 segData[o + 3] = y1;
                 const len = Math.hypot(x1 - x0, y1 - y0); // never zero: x always moves
-                segData[o + 4] = passGlow * (p.speedDim === 1 ? pieceDx / len : Math.pow(pieceDx / len, p.speedDim));
+                segData[o + 4] = p.glow * (p.speedDim === 1 ? pieceDx / len : Math.pow(pieceDx / len, p.speedDim));
                 o += 5;
                 x0 = x1;
                 y0 = y1;
               }
             }
           }
+          heldSweeps = null;
+          heldSegs = { data: segData, count: o / 5, width: lineWidth, rgb: [ar, ag, ab], round: true };
+          phos.addSegments!(heldSegs);
         }
-        passMs += ((performance.now() - built) / passes - passMs) * 0.1;
-        heldSegs = { data: segData, count: o / 5, width: lineWidth, rgb: [ar, ag, ab], round: true };
-        phos.addSegments!(heldSegs);
       }
       heldAt = now;
     } else if (take.state === "starved" && now - heldAt < TRACE_HOLD_MS) {
@@ -812,6 +882,8 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         ctx.lineCap = "round";
         ctx.strokeStyle = heldPaths.style;
         for (const path of heldPaths.paths) ctx.stroke(path);
+      } else if (!ctx && heldSweeps) {
+        phos.addSweeps!(heldSweeps);
       } else if (!ctx && heldSegs) {
         phos.addSegments!({ ...heldSegs, reuse: true });
       }

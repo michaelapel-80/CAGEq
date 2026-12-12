@@ -208,6 +208,33 @@ export type TraceSegments = {
   reuse?: boolean;
 };
 
+/** A trace moving from one shape to another, as the smear its beam leaves — see `Phosphor.addSweeps`. */
+export type TraceSweeps = {
+  /** Six floats per piece: its start shape's y at either end, its target shape's y at either end,
+   *  then the x of both ends (shared by the shapes), in the target canvas's pixels, y down. Pieces
+   *  no wider than about a pixel: x and y are spread independently within one (see FS_SWEEP). */
+  data: Float32Array;
+  /** How many pieces of `data` to draw. */
+  count: number;
+  /** The stretches of the motion to draw, three floats each: how much of the way from target back to
+   *  start is left at the stretch's beginning and at its end (1 = the start shape, 0 the target),
+   *  and the stretch's brightness. Equal ends: the shape at rest. */
+  steps: Float32Array;
+  stepCount: number;
+  /** How the light divides along a stretch: as (what is left of the way)^-dwell. An exponential
+   *  approach slows down as it goes, so its light per distance grows as 1 / what is left (1), and
+   *  an older part has faded more under the trail (+ the approach's time constant / the trail's). */
+  dwell: number;
+  /** The round spot's width, px, as `TraceSegments.width` with `round`. */
+  width: number;
+  /** Brightness per length goes as (horizontal step / length)^dim: 1 a beam of constant sweep rate,
+   *  0 an evenly drawn line. */
+  dim: number;
+  rgb: readonly [number, number, number];
+  /** The same `data` and `count` as the last call, unchanged since (as `TraceSegments.reuse`). */
+  reuse?: boolean;
+};
+
 /** A scrolling picture held as pixel columns — see `Phosphor.addColumns` (TimeScope's roll mode,
  *  rollScope.ts). */
 export type TraceColumns = {
@@ -268,6 +295,13 @@ export type Phosphor = {
    * spot swept along it, which sums exactly at a bend too. Present when `strokeTrace` is.
    */
   addSegments?(segs: TraceSegments): void;
+  /**
+   * Add a moving trace's light into this frame's trace: each piece swept from where it starts to
+   * where it ends, its energy spread over everything it passes, in closed form. What `addSegments`
+   * converges on for ever more in-between copies, without the copies: however far the trace moves,
+   * no separate lines, and one upload. Present when `strokeTrace` is.
+   */
+  addSweeps?(sweeps: TraceSweeps): void;
   /**
    * Add a scrolling picture held as pixel columns into this frame's trace (TimeScope's roll mode):
    * the columns stay on the GPU, so a frame uploads only the ones that changed, and the sub-pixel
@@ -621,6 +655,78 @@ void main(){
     across = clamp(min(vV + 0.5, uHalf) - max(vV - 0.5, -uHalf), 0.0, 1.0);
   }
   gl_FragColor = vec4(uRgb, along * across * vAlpha);
+}`;
+
+// `addSweeps`' pieces, one instance each, for one stretch of the motion (`uFrom` to `uTo`, see
+// TraceSweeps' `steps`). The piece covers a range of heights at the stretch's start and another at
+// its end; `lo`/`hi` bound everything between. Its light over y is a uniform spread along the piece
+// smeared by a uniform sweep (the rest of the range): two boxes, whose convolution is a
+// trapezoid. Exact when both ends move alike; where the piece also tilts on the way, a trapezoid of
+// the right total over the right range.
+//
+// A fragment's height also says where its light comes from: how far along the piece (so a slope is a
+// slanted streak rather than an upright blob, `vLean`) and how far into the stretch (so the light
+// per distance can follow the motion's slowing, `vWhen`). Both are the expected position given the
+// height, i.e. their covariance with it over its variance, clamped to the piece and the stretch; the
+// piece's own width in x gives up the spread that accounts for. The slowing counts only as far as
+// the height tells the moment at all (`vTrust`, their squared correlation): not for a piece at rest.
+const VS_SWEEP = `attribute vec2 aPos; attribute vec4 aY; attribute vec2 aX;
+uniform vec2 uSize; uniform float uReach, uFrom, uTo, uGlow, uDim, uWidth, uSigma;
+varying vec2 vP; varying vec3 vX; varying vec3 vY; varying float vE, vLean, vWhen, vTrust;
+float energy(float dx, float dy){
+  float len = length(vec2(dx, dy));
+  return uDim >= 1.0 ? dx : len * pow(dx / len, uDim);
+}
+void main(){
+  vec2 a = mix(aY.zw, aY.xy, uFrom), b = mix(aY.zw, aY.xy, uTo);
+  float lo = min(min(a.x, a.y), min(b.x, b.y)), hi = max(max(a.x, a.y), max(b.x, b.y));
+  float dx = aX.y - aX.x, da = abs(a.y - a.x), db = abs(b.y - b.x);
+  float along = min(0.5 * (da + db), hi - lo), sweep = hi - lo - along;
+  float slant = 0.5 * (a.y - a.x + b.y - b.x), move = 0.5 * (b.x - a.x + b.y - a.y);
+  float var12 = along * along + sweep * sweep + 12.0 * uSigma * uSigma; // twelve times the height's variance
+  vLean = dx * slant / var12;
+  vWhen = move / var12;
+  vTrust = move * vWhen;
+  float left = max(dx * sqrt(max(0.0, 1.0 - slant * slant / var12)), 0.1 * uSigma);
+  vX = vec3(0.5 * (aX.x + aX.y), 0.5 * left, 0.5 * dx);
+  vY = vec3(0.5 * (lo + hi), max(along, sweep), min(along, sweep));
+  vE = uGlow * uWidth * (energy(dx, da) + 4.0 * energy(dx, slant) + energy(dx, db)) / (6.0 * left); // Simpson, over the stretch
+  vP = vec2(aPos.x > 0.0 ? aX.y + uReach : aX.x - uReach, aPos.y > 0.0 ? hi + uReach : lo - uReach);
+  gl_Position = vec4(vP.x / uSize.x * 2.0 - 1.0, 1.0 - vP.y / uSize.y * 2.0, 0.0, 1.0);
+}`;
+
+// The deposit: that trapezoid under the round spot's Gaussian, times the piece's own extent in x
+// under the same Gaussian. A box convolved with a Gaussian is a difference of two of its integrals;
+// two boxes, a second difference of its double integral (`ramp`). A box narrower than the spot is
+// folded into the Gaussian's variance instead, where those differences would cancel to rounding.
+const FS_SWEEP = `precision highp float;
+varying vec2 vP; varying vec3 vX; varying vec3 vY; varying float vE, vLean, vWhen, vTrust;
+uniform float uSigma, uFrom, uTo, uDwell, uDwellNorm; uniform vec3 uRgb;
+// The normal distribution's integral (A&S 7.1.26, as erf1 in FS_SEG).
+float cdf(float z){
+  float x = abs(z) * 0.70710678;
+  float t = 1.0 / (1.0 + 0.3275911 * x);
+  float q = 0.5 * ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+  return z < 0.0 ? q : 1.0 - q;
+}
+float ramp(float z){ return z * cdf(z) + 0.39894228 * exp(-0.5 * z * z); }
+void main(){
+  float y = vP.y - vY.x, big = vY.y, small = vY.z, dens;
+  float x = vP.x - vX.x - clamp(vLean * y, -vX.z, vX.z);
+  float left = mix(uFrom, uTo, clamp(0.5 + vWhen * y, 0.0, 1.0));
+  if (big < uSigma) {
+    float s2 = uSigma * uSigma + (big * big + small * small) / 12.0;
+    dens = 0.39894228 / sqrt(s2) * exp(-0.5 * y * y / s2);
+  } else if (small < uSigma) {
+    float s = sqrt(uSigma * uSigma + small * small / 12.0);
+    dens = (cdf((y + 0.5 * big) / s) - cdf((y - 0.5 * big) / s)) / big;
+  } else {
+    float p = 0.5 * (big + small), q = 0.5 * (big - small), k = 1.0 / uSigma;
+    y = -abs(y); // symmetric: the side where the terms are small, so their differences keep precision
+    dens = (ramp((y + p) * k) - ramp((y + q) * k) - ramp((y - q) * k) + ramp((y - p) * k)) * uSigma / (big * small);
+  }
+  float cover = cdf((x + vX.y) / uSigma) - cdf((x - vX.y) / uSigma);
+  gl_FragColor = vec4(uRgb, max(0.0, vE * cover * dens * mix(1.0, uDwellNorm * pow(left, -uDwell), vTrust)));
 }`;
 
 // `overlayStroke`'s composite: the stroke's (unpremultiplied) coverage texture, premultiplied for
@@ -1185,6 +1291,20 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
     rgb: gl.getUniformLocation(segProg, "uRgb"),
   };
   const overTex = overProg && gl.getUniformLocation(overProg, "uTex");
+  const sweepProg = lineProg ? link(gl, FS_SWEEP, VS_SWEEP, ["aPos", "aY", "aX"]) : null;
+  const sweepU = sweepProg && {
+    size: gl.getUniformLocation(sweepProg, "uSize"),
+    reach: gl.getUniformLocation(sweepProg, "uReach"),
+    from: gl.getUniformLocation(sweepProg, "uFrom"),
+    to: gl.getUniformLocation(sweepProg, "uTo"),
+    glow: gl.getUniformLocation(sweepProg, "uGlow"),
+    dim: gl.getUniformLocation(sweepProg, "uDim"),
+    dwell: gl.getUniformLocation(sweepProg, "uDwell"),
+    dwellNorm: gl.getUniformLocation(sweepProg, "uDwellNorm"),
+    width: gl.getUniformLocation(sweepProg, "uWidth"),
+    sigma: gl.getUniformLocation(sweepProg, "uSigma"),
+    rgb: gl.getUniformLocation(sweepProg, "uRgb"),
+  };
   const lineBuf = lineProg ? gl.createBuffer() : null;
   const traceFbo = gl.createFramebuffer();
   const attachTrace = () => {
@@ -1455,7 +1575,7 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
   // bytes apart) over the shared quad on attribute 0, MAX-blended into whatever is bound; then back
   // to the state every other pass here assumes: no blending, plain attribute 0. The program and its
   // uniforms are the caller's.
-  // What `lineBuf` holds from `addSegments`, for its `reuse`; anything else uploaded clears it.
+  // What `lineBuf` holds from `addSegments` or `addSweeps`, for their `reuse`; anything else uploaded clears it.
   let segResident: Float32Array | null = null;
   let segResidentCount = 0;
   const drawSegments = (points: Float32Array, count: number) => {
@@ -1496,7 +1616,7 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
   };
 
   // All three GPU drawing calls, or none: views branch on `strokeTrace` alone.
-  const gpuTrace = !!(lineProg && fillProg && overProg && segProg && lineBuf && instancing && minmax);
+  const gpuTrace = !!(lineProg && fillProg && overProg && segProg && sweepProg && lineBuf && instancing && minmax);
 
   const strokeTrace = gpuTrace
     ? (st: TraceStroke) => {
@@ -1559,6 +1679,59 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
         gl.enable(gl.BLEND);
         gl.blendFuncSeparate(gl.ONE, gl.ZERO, gl.ONE, gl.ONE);
         instancing.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, sg.count);
+        gl.disable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ZERO);
+        instancing.vertexAttribDivisorANGLE(1, 0);
+        instancing.vertexAttribDivisorANGLE(2, 0);
+        gl.disableVertexAttribArray(1);
+        gl.disableVertexAttribArray(2);
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+      }
+    : undefined;
+
+  const addSweeps = gpuTrace
+    ? (sw: TraceSweeps) => {
+        if (!bindTrace(trace !== "gpu")) return;
+        trace = "gpu";
+        noteColour(sw.rgb);
+        if (!sweepProg || !sweepU || !instancing || sw.count < 1) return;
+        gl.useProgram(sweepProg);
+        const sigma = spotSigma(sw.width);
+        gl.uniform2f(sweepU.size, target.width, target.height);
+        gl.uniform1f(sweepU.reach, 4 * sigma);
+        gl.uniform1f(sweepU.sigma, sigma);
+        gl.uniform1f(sweepU.width, sw.width);
+        gl.uniform1f(sweepU.dim, sw.dim);
+        gl.uniform3f(sweepU.rgb, sw.rgb[0] / 255, sw.rgb[1] / 255, sw.rgb[2] / 255);
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineBuf);
+        if (!sw.reuse || segResident !== sw.data || segResidentCount !== sw.count) {
+          gl.bufferData(gl.ARRAY_BUFFER, sw.data.subarray(0, sw.count * 6), gl.DYNAMIC_DRAW);
+          segResident = sw.data;
+          segResidentCount = sw.count;
+        }
+        gl.enableVertexAttribArray(1);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 24, 0);
+        gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 24, 16);
+        instancing.vertexAttribDivisorANGLE(1, 1);
+        instancing.vertexAttribDivisorANGLE(2, 1);
+        gl.enable(gl.BLEND); // as addSegments: alpha adds, the colour is written
+        gl.blendFuncSeparate(gl.ONE, gl.ZERO, gl.ONE, gl.ONE);
+        for (let i = 0; i < sw.stepCount; i++) {
+          const from = sw.steps[3 * i];
+          const to = sw.steps[3 * i + 1];
+          // Normalised so the stretch's light sums to its brightness (the mean of left^-dwell is 1).
+          const q = from - to > 1e-4 && to > 0 ? sw.dwell : 0;
+          const mean = q === 0 ? 1 : Math.abs(q - 1) < 1e-3 ? Math.log(from / to) / (from - to) : (to ** (1 - q) - from ** (1 - q)) / ((q - 1) * (from - to));
+          gl.uniform1f(sweepU.from, from);
+          gl.uniform1f(sweepU.to, to);
+          gl.uniform1f(sweepU.dwell, q);
+          gl.uniform1f(sweepU.dwellNorm, 1 / mean);
+          gl.uniform1f(sweepU.glow, sw.steps[3 * i + 2]);
+          instancing.drawArraysInstancedANGLE(gl.TRIANGLE_STRIP, 0, 4, sw.count);
+        }
         gl.disable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ZERO);
         instancing.vertexAttribDivisorANGLE(1, 0);
@@ -1669,6 +1842,7 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
     fillTrace,
     overlayStroke,
     addSegments,
+    addSweeps,
     addColumns,
     setTone(saturation, contrast, headroom = 1, bloomWhite = 0) {
       if (tone[0] === saturation && tone[1] === contrast && tone[2] === headroom && tone[3] === bloomWhite) return;
@@ -1883,6 +2057,7 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
       if (fillProg) gl.deleteProgram(fillProg);
       if (overProg) gl.deleteProgram(overProg);
       if (segProg) gl.deleteProgram(segProg);
+      if (sweepProg) gl.deleteProgram(sweepProg);
       if (colsProg) gl.deleteProgram(colsProg);
       if (colsTex) gl.deleteTexture(colsTex);
       for (const pp of ping) {
@@ -2086,6 +2261,7 @@ function restorable(target: HTMLCanvasElement, linear: boolean, first: Phosphor)
   if (first.fillTrace) p.fillTrace = (fill) => impl.fillTrace?.(fill);
   if (first.overlayStroke) p.overlayStroke = (stroke) => impl.overlayStroke?.(stroke);
   if (first.addSegments) p.addSegments = (segs) => impl.addSegments?.(segs);
+  if (first.addSweeps) p.addSweeps = (sweeps) => impl.addSweeps?.(sweeps);
   if (first.addColumns) p.addColumns = (cols) => impl.addColumns?.(cols);
   if (first.setTone) p.setTone = (saturation, contrast, headroom, bloomWhite) => impl.setTone?.(saturation, contrast, headroom, bloomWhite);
   return p;
