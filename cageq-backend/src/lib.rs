@@ -155,7 +155,7 @@ fn tilt_sections(pivot_hz: f64, slope: f64) -> Vec<Filter> {
             let near = p + dir * k * TILT_SPACING_OCTAVES;
             let far = (p + dir * (k + 1.0) * TILT_SPACING_OCTAVES).clamp(lo, hi);
             let width = (far - near) * dir;
-            if !(width > 1e-9) || k >= TILT_MAX_SECTIONS as f64 {
+            if width <= 1e-9 || k >= TILT_MAX_SECTIONS as f64 {
                 break;
             }
             let freq_hz = 2f64.powf((near + far) / 2.0).min(TILT_SHELF_MAX_HZ);
@@ -537,10 +537,11 @@ mod tests {
     /// sliver by the band's top edge once put one at up to 20 kHz, refusing the whole correction.
     #[test]
     fn no_tilt_shelf_sits_above_the_apos_limit_at_44k1() {
+        const { assert!(TILT_SHELF_MAX_HZ < 0.45 * 44_100.0) };
         let mut hz = TILT_LO_HZ;
         while hz <= TILT_HI_HZ {
             for f in expand_tilts(&[Filter { kind: FilterType::Tilt, freq_hz: hz, gain_db: 3.0, q: 0.0 }]) {
-                assert!(f.freq_hz <= TILT_SHELF_MAX_HZ && f.freq_hz < 0.45 * 44_100.0, "{} Hz shelf at a {hz} Hz pivot", f.freq_hz);
+                assert!(f.freq_hz <= TILT_SHELF_MAX_HZ, "{} Hz shelf at a {hz} Hz pivot", f.freq_hz);
             }
             hz *= 1.001;
         }
