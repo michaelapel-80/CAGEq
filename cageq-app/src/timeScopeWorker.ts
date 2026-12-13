@@ -24,10 +24,12 @@ export type TimeScopeWorkerIn =
       ring: ArrayBuffer;
       accent: [number, number, number];
       frameCap: number;
+      hidden: boolean;
       state: TimeScopeState;
     }
   | { type: "set"; patch: Partial<TimeScopeState> }
-  | { type: "frameCap"; cap: number };
+  | { type: "frameCap"; cap: number }
+  | { type: "hidden"; hidden: boolean };
 
 /** To the component: a warning, for the page's console; or a failure to start. */
 export type TimeScopeWorkerOut = { type: "warn"; text: string } | { type: "failed"; why: string };
@@ -36,6 +38,7 @@ const post = (m: TimeScopeWorkerOut) => (self as unknown as Worker).postMessage(
 
 let renderer: TimeScopeRenderer | null = null;
 let cap = 0;
+let hidden = false; // the page is (restLoop.ts)
 // What arrived before the renderer was up (the WebAssembly module loads first), applied after.
 let pending: Partial<TimeScopeState> = {};
 
@@ -50,11 +53,16 @@ self.onmessage = async (e: MessageEvent<TimeScopeWorkerIn>) => {
     cap = m.cap;
     return;
   }
+  if (m.type === "hidden") {
+    hidden = m.hidden;
+    return;
+  }
   // init
   const ring = ringFromBuffer(m.ring);
   if (!ring) return post({ type: "failed", why: "unknown scope ring layout" });
   skipToNow(ring);
   cap = m.frameCap;
+  hidden = m.hidden;
   const clock = new ScopeClock();
   // Read as the page's own feed does (streams.ts `pollScopeRing`): each window at its sent time.
   clock.setSource(() => {
@@ -73,6 +81,8 @@ self.onmessage = async (e: MessageEvent<TimeScopeWorkerIn>) => {
         trail: m.trail,
         peak: m.peak,
         take: (now) => reader.take(now),
+        quiet: (now) => clock.quiet(now),
+        hidden: () => hidden,
         accent: m.accent,
         frameDue: frameGateWith(() => cap),
         warn: (text) => post({ type: "warn", text }),

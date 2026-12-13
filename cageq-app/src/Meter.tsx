@@ -3,9 +3,10 @@ import { FrameCapRow, frameGate } from "./frameLimit";
 import { frameClock } from "./frameClock";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { meterStream, scopeReader, type MeterData } from "./streams";
+import { meterStream, scopeReader, soundQuiet, type MeterData } from "./streams";
+import { REST_MIN_MS, restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
-import { accentRgb, createPhosphor, createPhosphorColumn, excitationShowing, retuneForRelativeContrast, windowDoseMult } from "./phosphor";
+import { accentRgb, createPhosphor, createPhosphorColumn, excitationShowing, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT } from "./appZoom";
@@ -331,7 +332,6 @@ export function Meter({
     let peakFalling = false; // left its peak (PEAK_HOLD_LEVEL)
     let peakShown = false;
 
-    let raf = 0;
     let last = performance.now();
 
     // Per-velocity-bucket segment buffers, reused across frames — replaces a fresh `Path2D` per
@@ -378,10 +378,7 @@ export function Meter({
       // (frameClock.ts) — not when this callback happened to start running: that varies by however
       // long the frame's earlier work took, and the playout clock (scopeClock.ts) ties motion to it.
       const now = frameClock.time(ts);
-      if (!frameDue(now)) {
-        raf = requestAnimationFrame(render);
-        return;
-      }
+      if (!frameDue(now)) return;
       const dt = Math.max(0, Math.min(0.1, (now - last) / 1000)); // clamp after a tab-switch stall
       last = now;
       const p = paramsRef.current;
@@ -576,11 +573,16 @@ export function Meter({
         }
         if (shown) el.style.bottom = mark(pctOf(peakDb, LEVEL_MIN_DB));
       }
-      raf = requestAnimationFrame(render);
     };
-    raf = requestAnimationFrame(render);
+    const stop = restLoop({
+      draw: render,
+      canvas: cv,
+      quiet: soundQuiet,
+      inputs: () => [paramsRef.current, cv.width, cv.height],
+      settleMs: () => Math.max(REST_MIN_MS, settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab])),
+    });
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       phos.dispose(); // frees the GL textures/programs; a leaked context would survive the unmount
     };
   }, [hasBars]);

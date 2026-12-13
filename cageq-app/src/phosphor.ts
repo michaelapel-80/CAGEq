@@ -996,6 +996,13 @@ export function excitationShowing(level: number, contrast: number, rgb: readonly
   return Math.pow(srgbToLinear1(level) / srgbToLinear1(Math.max(rgb[0], rgb[1], rgb[2]) / 255), 1 / contrast);
 }
 
+/** How long a linear-light trail takes to settle once nothing new is drawn, ms: from well past full
+ *  down to half a step of an 8-bit display, at the slower (tail) rate throughout. For a view that
+ *  stops drawing when its picture has stopped changing (restLoop.ts). */
+export function settleMs(tau: number, tail: number, contrast: number, rgb: readonly [number, number, number]): number {
+  return 1000 * tau * Math.max(1, tail) * Math.log(4 / Math.min(1, excitationShowing(0.5 / 255, contrast, rgb)));
+}
+
 /** A vertical strip of a linear-light phosphor on the CPU: FS_ACCUM's excitation over a box spot,
  *  one value per canvas row, in step with `Phosphor`'s own calls. For a view that has to know where
  *  its light is. Reading the GPU back would tell it exactly, but WebGL 1 can only do that by

@@ -1942,6 +1942,33 @@ fn set_cache_dir_env(dir: &Path) {
 }
 
 
+/// Tell `window`'s webview whether it can be seen: not while minimised. WebView2 leaves that to the
+/// host, and wry doesn't do it — so a minimised window went on drawing its views at the display's
+/// full rate (measured: half a core, and as much GPU as on screen). Hidden, the page gets no frames
+/// and `document.hidden` is true, which the streams already allow for (streams.ts).
+fn follow_minimised(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    {
+        let visible = !window.is_minimized().unwrap_or(false);
+        let label = window.label().to_string();
+        let _ = window.with_webview(move |pw| {
+            let controller = pw.controller();
+            // SAFETY: plain COM calls on the live controller, on the main thread (`with_webview`).
+            // Only on a change: this runs on every step of a resize.
+            unsafe {
+                let mut was = windows_core::BOOL::default();
+                if controller.IsVisible(&mut was).is_ok() && was.as_bool() != visible {
+                    if let Err(e) = controller.SetIsVisible(visible) {
+                        eprintln!("[cageq] webview '{label}': visible({visible}) failed: {e}");
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Rasterize the page's own content (the panels, text, the slot chips' glow) on the CPU, on
@@ -1990,6 +2017,13 @@ pub fn run() {
         // window's channel stays subscribed forever and its ~20 KB/frame payloads pile up in
         // Tauri's `ChannelDataIpcQueue` — a ~1 MB/s leak in *this* process, see `StreamSubs`.
         .on_window_event(|window, event| {
+            // Minimising comes as a resize, and so does coming back.
+            if matches!(event, tauri::WindowEvent::Resized(_)) {
+                use tauri::Manager;
+                if let Some(w) = window.get_webview_window(window.label()) {
+                    follow_minimised(&w);
+                }
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager;
                 drop_subs(&window.state::<StreamSubs>(), window.label());

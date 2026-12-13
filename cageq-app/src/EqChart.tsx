@@ -2,14 +2,15 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefOb
 import { FrameCapRow, frameGate } from "./frameLimit";
 import { frameClock } from "./frameClock";
 import { APP_ZOOM_EVENT } from "./appZoom";
-import { spectrumAt } from "./streams";
+import { soundQuiet, spectrumAt } from "./streams";
+import { REST_MIN_MS, restLoop } from "./restLoop";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { Band, composedCurveDb, highPassFc, HP_SLOPES, logGrid, TILT_MAX_SLOPE, phaseDeg, type FadingCurve, type ResponseModel, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
 import { fftWindowMs } from "./fftWindow";
 import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
-import { accentRgb, createPhosphor, DOSE_REF_FPS, type TraceStroke } from "./phosphor";
+import { accentRgb, createPhosphor, DOSE_REF_FPS, settleMs, type TraceStroke } from "./phosphor";
 import { tessellatedCapacity, tessellateSmooth, traceSmooth } from "./spline";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { fmtReadoutHz, fmtSnappedHz, noteShift, snapBin, snapRequested, snapSpan, SNAP_SPAN_COLOR } from "./peakSnap";
@@ -776,7 +777,6 @@ export function EqChart({
     // Linear light: the wash's light adds and decays as light (see PhosphorOptions).
     const phos = createPhosphor(cv, { linearLight: true });
     if (!phos) return;
-    let raf = 0;
     let last = performance.now();
     // Each bin's own (x, top-edge y) — the wash fill draws `yScratch` straight; the stroke draws a
     // separately time-smoothed copy of it (`yStrokeSmooth`, below) instead. Computed once per frame
@@ -825,10 +825,7 @@ export function EqChart({
       // The frame's own time — rAF's timestamp put on the refresh grid (frameClock.ts) — not when
       // this callback happened to start: the trace's smoothing and dose step by it.
       const now = frameClock.time(ts);
-      if (!frameDue(now)) {
-        raf = requestAnimationFrame(render);
-        return;
-      }
+      if (!frameDue(now)) return;
       const dt = Math.max(0, Math.min(0.1, (now - last) / 1000)); // clamp after a tab-switch stall
       last = now;
       const { eqBands, preampDb, sampleRate, model, PAD: vbPad, H: vbH, W: vbW, specParams } = specDrawCtx.current;
@@ -1134,11 +1131,19 @@ export function EqChart({
       phos.setTone?.(specParams.saturation, specParams.contrast, specParams.headroom);
       phos.commit(dt, specParams.tau, specParams.tail, SPEC_DOSE_MULT * (TAU_REF / specParams.tau));
       if (pendingStroke) phos.overlayStroke!(pendingStroke);
-      raf = requestAnimationFrame(render);
     };
-    raf = requestAnimationFrame(render);
+    const stop = restLoop({
+      draw: render,
+      canvas: cv,
+      quiet: soundQuiet,
+      inputs: () => {
+        const { eqBands, preampDb, sampleRate, model, specParams, W: vbW, H: vbH } = specDrawCtx.current;
+        return [eqBands, preampDb, sampleRate, model, specParams, vbW, vbH, cv.width, cv.height, hoverRef.current, snapRequested()];
+      },
+      settleMs: () => Math.max(REST_MIN_MS, settleMs(specDrawCtx.current.specParams.tau, specDrawCtx.current.specParams.tail, specDrawCtx.current.specParams.contrast, acc)),
+    });
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       phos.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

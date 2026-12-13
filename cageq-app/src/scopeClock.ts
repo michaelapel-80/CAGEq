@@ -120,6 +120,13 @@ const KEEP_MS = 1000;
 /** A reader further behind the playhead than this (a view that stopped drawing) skips ahead, ms. */
 const MAX_BEHIND_MS = 100;
 
+/** A sample this far from zero is sound, -140 dB: under the last bit of 24-bit audio, so anything
+ *  but digital silence counts. */
+const SOUND_MIN = 1e-7;
+
+/** What's playing, for `ScopeClock.quiet`. */
+export type Quiet = false | "idle" | "silent";
+
 export class ScopeClock {
   private wins: Win[] = [];
   private seq = 0;
@@ -143,6 +150,7 @@ export class ScopeClock {
   private offset = NaN; // playhead (counter ms) − performance.now(), slewed toward its target
   private lastNow = NaN;
   private idle = true;
+  private soundEnd = -Infinity; // the end of the newest window with sound in it, counter ms
   // Sample buffers of dropped windows, reused for new ones: typed-array backing stores count as
   // external memory in V8, and allocating two per window (200 a second) is the kind of churn that
   // triggers full mark-compact GCs. A reader only holds a window's arrays within one frame, and
@@ -212,10 +220,15 @@ export class ScopeClock {
     this.targetDirty = true;
     const l = this.buffer(n);
     const r = this.buffer(n);
+    let sound = false;
     for (let i = 0; i < n; i++) {
-      l[i] = s.xy[2 * i];
-      r[i] = s.xy[2 * i + 1];
+      const a = s.xy[2 * i];
+      const b = s.xy[2 * i + 1];
+      l[i] = a;
+      r[i] = b;
+      if (a > SOUND_MIN || a < -SOUND_MIN || b > SOUND_MIN || b < -SOUND_MIN) sound = true;
     }
+    if (sound) this.soundEnd = end;
     this.wins.push({ seq: this.seq++, l, r, n, rate: s.rate, t0, end, contiguous });
     const keepFrom = nowQ - KEEP_MS;
     let drop = 0;
@@ -277,6 +290,19 @@ export class ScopeClock {
       this.lastNow = nowMs;
     }
     return nowMs + this.offset;
+  }
+
+  /** Whether there's no sound at `nowMs` (performance.now()) nor about to be: "idle" without a
+   *  stream, "silent" with one that has only zeros in it (a paused player often keeps its stream
+   *  open), false with sound. Reads what's new first, but leaves the playhead alone: a view asks
+   *  this between frames too (restLoop.ts), and the playhead measures the frames. */
+  quiet(nowMs: number): Quiet {
+    this.source?.();
+    const last = this.wins[this.wins.length - 1];
+    if (last === undefined || Number.isNaN(this.offset)) return "idle";
+    const p = nowMs + this.offset;
+    if (p - last.end > IDLE_GRACE_MS) return "idle";
+    return p - this.soundEnd > IDLE_GRACE_MS ? "silent" : false;
   }
 
   /** How far the playhead is ahead of playback (≤ 0 — behind), ms; for diagnostics. */

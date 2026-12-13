@@ -8,8 +8,9 @@ import { composedCurveDb, type FadingCurve, retargetFadingCurve, stepFadingCurve
 import { fcHue } from "./fcColor";
 import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
-import { spectrumAt } from "./streams";
-import { accentRgb, createPhosphor, retuneForRelativeContrast, substepWeights } from "./phosphor";
+import { soundQuiet, spectrumAt } from "./streams";
+import { REST_MIN_MS, restLoop } from "./restLoop";
+import { accentRgb, createPhosphor, retuneForRelativeContrast, settleMs, substepWeights } from "./phosphor";
 import { sampleSmooth } from "./spline";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { FftSizeRow, type SpectrumData } from "./EqChart";
@@ -635,7 +636,6 @@ export function SpectrumScope({
     if (!phos.precise) console.warn("[SpectrumScope] phosphor fell back to the 8-bit canvas accumulator (no half-float GPU support)");
     const [ar, ag, ab] = accentRgb(cv);
 
-    let raf = 0;
     let last = performance.now();
     // The stroke gradient depends only on theme + plot geometry + glow — cached and rebuilt only
     // when the key actually changes, instead of every frame (see EqChart's identical
@@ -707,10 +707,7 @@ export function SpectrumScope({
       // This frame's spectrum update, on the playout timeline (streams.ts's `spectrumAt`).
       const applied = spectrumAt(now);
       if (applied) curRef.current = applied;
-      if (!frameDue(now)) {
-        raf = requestAnimationFrame(render);
-        return;
-      }
+      if (!frameDue(now)) return;
       const dt = Math.max(0, Math.min(0.1, (now - last) / 1000)); // clamp after a tab-switch stall
       last = now;
       const p = paramsRef.current;
@@ -1042,11 +1039,16 @@ export function SpectrumScope({
       // TAU_REF/p.trailTau is the Trail/Glow orthogonality fix — see TAU_REF's own doc.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
       phos.commit(dt, p.trailTau, p.tail, TAU_REF / p.trailTau, p.bloom, p.haze);
-      raf = requestAnimationFrame(render);
     };
-    raf = requestAnimationFrame(render);
+    const stop = restLoop({
+      draw: render,
+      canvas: cv,
+      quiet: soundQuiet,
+      inputs: () => [paramsRef.current, eqRef.current, cv.width, cv.height, hoverRef.current, snapRequested()],
+      settleMs: () => Math.max(REST_MIN_MS, settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab])),
+    });
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       phos.dispose();
     };
   }, []);

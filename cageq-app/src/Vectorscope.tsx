@@ -5,9 +5,10 @@ import { useTranslation } from "react-i18next";
 import { listen, emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { type Band, type FadingInverse, type ResponseModel, retargetFadingInverse, stepFadingInverse } from "./biquad";
-import { scopeReader } from "./streams";
+import { scopeReader, soundQuiet } from "./streams";
+import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
-import { accentRgb, createPhosphor, retuneForRelativeContrast, windowDoseMult } from "./phosphor";
+import { accentRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT, beamScale, noteScopeTube } from "./appZoom";
@@ -361,7 +362,6 @@ export function Vectorscope({
     if (!phos.precise) console.warn("[Vectorscope] phosphor fell back to the 8-bit canvas accumulator (no half-float GPU support)");
     const [ar, ag, ab] = accentRgb(cv);
 
-    let raf = 0;
     let last = performance.now();
     // Per-velocity-bucket segment buffers, reused across frames — replaces a fresh `Path2D` per
     // bucket (VEL_BUCKETS) per scope window (~60/s from the backend). Path2D has no reset/clear
@@ -409,10 +409,7 @@ export function Vectorscope({
       // (frameClock.ts) — not when this callback happened to start running: that varies by however
       // long the frame's earlier work took, and the playout clock (scopeClock.ts) ties motion to it.
       const now = frameClock.time(ts);
-      if (!frameDue(now)) {
-        raf = requestAnimationFrame(render);
-        return;
-      }
+      if (!frameDue(now)) return;
       const dt = Math.max(0, Math.min(0.1, (now - last) / 1000)); // clamp after a tab-switch stall
       last = now;
       const p = paramsRef.current;
@@ -656,11 +653,16 @@ export function Vectorscope({
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
       phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
 
-      raf = requestAnimationFrame(render);
     };
-    raf = requestAnimationFrame(render);
+    const stop = restLoop({
+      draw: render,
+      canvas: cv,
+      quiet: soundQuiet,
+      inputs: () => [paramsRef.current, cv.width, beamScale(fillRef.current, sideRef.current)],
+      settleMs: () => settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab]),
+    });
     return () => {
-      cancelAnimationFrame(raf);
+      stop();
       phos.dispose(); // frees the GL textures/programs; a leaked context would survive the unmount
     };
   }, []);

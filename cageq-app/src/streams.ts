@@ -1,7 +1,7 @@
 import { invoke, Channel } from "@tauri-apps/api/core";
 import type { SpectrumData } from "./EqChart";
 import type { ScopeData } from "./Vectorscope";
-import { ScopeClock, type ScopeReader } from "./scopeClock";
+import { ScopeClock, type Quiet, type ScopeReader } from "./scopeClock";
 import { forEachNew, readRecord, readScopeWindow, ringFromBuffer, skipToNow, type Ring } from "./ringRead";
 
 /**
@@ -42,10 +42,11 @@ export type MeterData = {
  * alive while nothing drains the channel, and payloads over 8 KiB park in a Tauri-internal queue
  * until the webview fetches them. See `StreamSubs` in src-tauri/src/lib.rs.
  *
- * Chromium throttles timers in hidden windows, so a minimised/occluded view stops beating and the
- * backend stops feeding it. That's the wanted behaviour, not a bug — those views aren't painting
- * either (their render loops are rAF-driven) — and the `visibilitychange` beat makes coming back
- * immediate rather than waiting out the next interval.
+ * Chromium throttles timers in hidden pages, so a minimised window (hidden by the backend's
+ * `follow_minimised`: WebView2 doesn't do it by itself) may stop beating and the backend stop
+ * feeding it. That's the wanted behaviour, not a bug — its views aren't painting either (their
+ * render loops are rAF-driven) — and the `visibilitychange` beat makes coming back immediate
+ * rather than waiting out the next interval. A window merely covered by others stays visible.
  */
 const HEARTBEAT_MS = 1000;
 let beating = false;
@@ -207,15 +208,24 @@ function decodeSpectrum(time: number, a: Float32Array[]): SpectrumData {
 // The record streams' readers, run once a frame (and by `spectrumAt` before it looks).
 const ringPollers: (() => void)[] = [];
 let ringLoop = false;
+/** How long after the last sound the ring loop stops running on frames, and how often it looks then. */
+const RING_REST_AFTER_MS = 5000;
+const RING_REST_POLL_MS = 16;
 function pollRings(): void {
   for (const p of ringPollers) p();
 }
 function startRingLoop(): void {
   if (ringLoop) return;
   ringLoop = true;
+  // On a timer once it's been quiet a while (restLoop.ts has the why): the readings still have to
+  // reach their floor, and arrive again when sound does.
+  let heardAt = performance.now();
   const tick = () => {
     pollRings();
-    requestAnimationFrame(tick);
+    const now = performance.now();
+    if (!soundQuiet(now)) heardAt = now;
+    if (now - heardAt > RING_REST_AFTER_MS) setTimeout(tick, RING_REST_POLL_MS);
+    else requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
 }
@@ -331,6 +341,12 @@ export const scopeStream = makeStream<ScopeData>("subscribe_scope");
 const scopeClock = new ScopeClock();
 let clockUsers = 0;
 let clockUnsub: (() => void) | null = null;
+
+/** Whether there's no sound at `nowMs` (see ScopeClock's `quiet`). False without a running clock in
+ *  this window: nothing says then. */
+export function soundQuiet(nowMs: number): Quiet {
+  return clockUsers > 0 && scopeClock.quiet(nowMs);
+}
 
 // Spectrum updates on the same playout timeline: each one applied once the playhead reaches its
 // analysis window's end (`t_end`), so they land evenly — one per FFT step, 42.7 ms apart — and in

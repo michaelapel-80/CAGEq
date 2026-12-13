@@ -10,10 +10,11 @@
  * state (`TimeScopeState`), set by the component when it changes.
  */
 import { frameClock } from "./frameClock";
+import { REST_MIN_MS, restLoop } from "./restLoop";
 import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./biquad";
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector, type TriggerSlope } from "./scopeTrigger";
-import type { ScopeTake } from "./scopeClock";
-import { createPhosphor, frameDoseMult, heldDoseMult, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments, type TraceSweeps } from "./phosphor";
+import type { Quiet, ScopeTake } from "./scopeClock";
+import { createPhosphor, frameDoseMult, heldDoseMult, settleMs, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments, type TraceSweeps } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, lanczosWeights, LANCZOS_PHASES, MAX_PIECES, PIECE_PX } from "./beamPath";
 import type { ScopeEq } from "./Vectorscope";
@@ -77,6 +78,8 @@ export const REF_SIZE = 512; // beam width authored against this reference heigh
 const PEAK_RELEASE_DB_PER_SEC = 20;
 const PEAK_HOLD_MS = 1200;
 const DB_FLOOR = -120;
+/** The peak lines' fall from full scale to nothing, ms: the rest (restLoop.ts) waits for it. */
+const PEAK_FALL_MS = (-1000 * DB_FLOOR) / PEAK_RELEASE_DB_PER_SEC;
 // The release stops at what the signal reads now (the latest window's reading), not below it: the
 // hold only re-arms on a reading at or above the line, so a steady tone whose readings wobble a hair
 // under the one that set it (0.001 dB, with undistort on) let the hold lapse every second or so,
@@ -263,6 +266,10 @@ export type TimeScopeEnv = {
   trail: PhosphorCanvas;
   peak: PhosphorCanvas;
   take: (now: number) => ScopeTake;
+  /** Whether there's no sound at this time (ScopeClock's `quiet`): the loop rests once the picture settled. */
+  quiet: (now: number) => Quiet;
+  /** The page is hidden (RestLoopOptions' `hidden`), where the loop doesn't run on it. */
+  hidden?: () => boolean;
   accent: readonly [number, number, number];
   frameDue: (now: number) => boolean;
   /** Where warnings go: a worker's console isn't the page's, so the worker forwards them. */
@@ -301,7 +308,6 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   // running filter state, rebuilt when the EQ or the rate changes.
   let inv: FadingInverse | null = null;
 
-  let raf = 0;
   let last = performance.now();
   // The newest trace, redrawn until the next window replaces it (TRACE_HOLD_MS): when it was
   // built, and either the GPU path's segments (in `segData`) or the fallback's paths.
@@ -381,10 +387,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     // (frameClock.ts) — not when this callback happened to start running: that varies by however
     // long the frame's earlier work took, and the playout clock (scopeClock.ts) ties motion to it.
     const now = frameClock.time(ts);
-    if (!frameDue(now)) {
-      raf = requestAnimationFrame(render);
-      return;
-    }
+    if (!frameDue(now)) return;
     const dt = Math.max(0, Math.min(0.1, (now - last) / 1000));
     last = now;
     const p = state.params;
@@ -893,18 +896,30 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
     if (rolling) phos.commit(dt, ROLL_TAU, 1, heldDoseMult(ROLL_TAU, TAU_REF), p.bloom, p.haze);
     else phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
-
-    raf = requestAnimationFrame(render);
   };
 
-  raf = requestAnimationFrame(render);
+  const stop = restLoop({
+    draw: render,
+    canvas: cv,
+    quiet: env.quiet,
+    hidden: env.hidden,
+    inputs: () => [state.params, state.beamScale, state.width, state.height],
+    settleMs: () => {
+      const p = state.params;
+      // Rolling: until the silence has filled the screen. Otherwise the trail's fade.
+      const settled = p.trigger
+        ? settleMs(p.trailTau, p.tail, p.contrast, env.accent)
+        : (ROLL_MS_PER_DIV_STEPS[p.rollMsPerDivIdx] ?? ROLL_MS_PER_DIV_STEPS[0]) * DIVISIONS + 1000;
+      return Math.max(REST_MIN_MS, settled) + PEAK_FALL_MS;
+    },
+  });
   return {
     set(patch) {
       state = { ...state, ...patch };
       if (patch.width !== undefined || patch.height !== undefined) resize();
     },
     stop() {
-      cancelAnimationFrame(raf);
+      stop();
       phos.dispose(); // frees the GL textures/programs; a leaked context would survive the unmount
     },
   };
