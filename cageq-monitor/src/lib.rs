@@ -325,6 +325,18 @@ mod windows_impl {
     const RMS_TAU_SECS: f64 = 0.3;
     /// No frames for at least this long ⇒ the endpoint is idle (report `signal: false`).
     const SILENCE_GAP: Duration = Duration::from_millis(300);
+    /// Momentary and short-term loudness are put together from blocks this long, each measured once
+    /// as it fills up (see [`Loudness`]), so they move in steps of it.
+    const LOUDNESS_BLOCK_MS: u32 = 10;
+    /// Blocks in the momentary (400 ms) and short-term (3 s) windows.
+    const MOMENTARY_BLOCKS: usize = 400 / LOUDNESS_BLOCK_MS as usize;
+    const SHORT_TERM_BLOCKS: usize = 3000 / LOUDNESS_BLOCK_MS as usize;
+    /// How often integrated loudness and loudness range are worked out again: that goes over
+    /// everything measured so far, so on every tick it cost more the longer the app ran (4.7% of a
+    /// core after 8 hours). They can't change faster than this shows: integrated gains a block every
+    /// 100 ms, range one a second.
+    const INTEGRATED_INTERVAL: Duration = Duration::from_millis(100);
+    const RANGE_INTERVAL: Duration = Duration::from_secs(1);
     /// Level-bar range (dBFS): the phosphor histogram's segments span BAR_MIN_DB..0.
     const BAR_MIN_DB: f32 = -40.0;
     /// Number of segments in the phosphor level histogram (bar resolution).
@@ -610,6 +622,12 @@ mod windows_impl {
     /// Power multiplier applied per emit while genuinely silent (endpoint idle) — fades the stored
     /// spectrum toward the floor instead of freezing it lit (≈35 dB/s at the 16 ms cadence).
     const SPEC_IDLE_DECAY: f32 = 0.88;
+    /// Bin power under which the idle fade is over: well below what either of the spectrum's scales
+    /// (`power_scale`, `raw_power_scale`, ~1e-7 and smaller) lifts to SPEC_FLOOR.
+    const IDLE_DONE_POWER: f32 = 1e-16;
+    /// How often an idle spectrum is still sent once its fade is over, so a page reading the
+    /// `Channel` doesn't take the stream for wedged (streams.ts's STALL_MS, 3 s).
+    const SPECTRUM_KEEPALIVE: Duration = Duration::from_secs(1);
 
     // --- stereo vectorscope (loopback X-Y goniometer) ---
     /// The cadence of the empty windows that tell the UI the endpoint is idle (see
@@ -1320,14 +1338,26 @@ mod windows_impl {
         raw_scale: f32,     // half_width / sigma — see the comment where `gaussian_power` sets it
     }
 
+    /// The sum of `a[i] * b[i]`, in eight running sums the compiler can keep in one vector register
+    /// (it may not reorder a plain float sum). Most of a [`Spectrum::snapshot`]'s time was this.
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        const LANES: usize = 8;
+        let (a8, a_rest) = a.as_chunks::<LANES>();
+        let (b8, b_rest) = b.as_chunks::<LANES>();
+        let rest: f32 = a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum();
+        let mut sums = [0.0f32; LANES];
+        for (x, y) in a8.iter().zip(b8) {
+            for k in 0..LANES {
+                sums[k] += x[k] * y[k];
+            }
+        }
+        sums.iter().sum::<f32>() + rest
+    }
+
     impl GaussianPower {
         /// `(density, raw)` of `power` — see [`gaussian_power`].
         fn apply(&self, power: &[f32]) -> (f32, f32) {
-            let acc: f32 = power[self.lo_i..self.lo_i + self.weights.len()]
-                .iter()
-                .zip(&self.weights)
-                .map(|(p, w)| p * w)
-                .sum();
+            let acc = dot(&power[self.lo_i..self.lo_i + self.weights.len()], &self.weights);
             (acc * self.density_scale, acc * self.raw_scale)
         }
     }
@@ -1414,20 +1444,14 @@ mod windows_impl {
         if n < 3 {
             return Vec::new();
         }
-        let v: Vec<f32> = power
-            .iter()
-            .map(|&p| if p > 0.0 { 10.0 * (p * power_scale).log10() } else { f32::NEG_INFINITY })
-            .collect();
-
-        let mut loudest = f32::NEG_INFINITY;
-        for &x in &v {
-            if x > loudest {
-                loudest = x;
-            }
-        }
+        // Everything up to the refinement compares the powers themselves, ratios standing in for dB
+        // differences: the order is the same, and a logarithm per bin was most of this function.
+        let db = |p: f32| if p > 0.0 { 10.0 * (p * power_scale).log10() } else { f32::NEG_INFINITY };
+        let ratio = |db: f32| 10f32.powf(db / 10.0);
+        let loudest = power.iter().fold(0.0f32, |m, &p| m.max(p));
         // Absolute silence gate — see PEAK_SILENCE_FLOOR_DB's own doc. WASAPI keeps delivering
         // (all near-zero) frames as long as a stream is open, so this can't rely on `signal`.
-        if loudest < PEAK_SILENCE_FLOOR_DB {
+        if db(loudest) < PEAK_SILENCE_FLOOR_DB {
             return Vec::new();
         }
 
@@ -1441,8 +1465,8 @@ mod windows_impl {
         let max_bin = ((SPEC_F_MAX / bin_hz).floor() as usize).min(n - 1);
         let mut candidates: Vec<(usize, f32)> = Vec::new();
         for i in min_bin..max_bin {
-            if v[i] > v[i - 1] && v[i] >= v[i + 1] {
-                candidates.push((i, v[i]));
+            if power[i] > power[i - 1] && power[i] >= power[i + 1] {
+                candidates.push((i, power[i]));
             }
         }
 
@@ -1450,30 +1474,31 @@ mod windows_impl {
         // (or the array ends), tracking the lowest point crossed each way. A shoulder bump never
         // finds a valley deep enough before running into the bigger peak it's riding on; a
         // standalone peak does.
+        let min_prominence = ratio(PEAK_MIN_PROMINENCE_DB);
         let prominent: Vec<(usize, f32)> = candidates
             .into_iter()
             .filter(|&(i, val)| {
                 let mut left_min = val;
                 let mut j = i;
-                while j > 0 && v[j - 1] <= val {
+                while j > 0 && power[j - 1] <= val {
                     j -= 1;
-                    left_min = left_min.min(v[j]);
+                    left_min = left_min.min(power[j]);
                 }
                 let mut right_min = val;
                 let mut k = i;
-                while k + 1 < n && v[k + 1] <= val {
+                while k + 1 < n && power[k + 1] <= val {
                     k += 1;
-                    right_min = right_min.min(v[k]);
+                    right_min = right_min.min(power[k]);
                 }
-                val - left_min.max(right_min) >= PEAK_MIN_PROMINENCE_DB
+                val >= left_min.max(right_min) * min_prominence
             })
             .collect();
 
         // 2.5) Noise-floor gate: prominence alone can't tell a real quiet feature from the
         // floor's own statistical ripple — this can, since it's relative to the loudest thing
         // actually in the frame rather than each candidate's own immediate neighbours.
-        let audible: Vec<(usize, f32)> =
-            prominent.into_iter().filter(|&(_, val)| loudest - val <= max_range_db).collect();
+        let quietest = loudest / ratio(max_range_db);
+        let audible: Vec<(usize, f32)> = prominent.into_iter().filter(|&(_, val)| val >= quietest).collect();
 
         // 3) Harmonic folding: ascending frequency (bin index already is, for this uniformly-
         // spaced array), so a later, higher partial can fold into a root added just before it in
@@ -1495,8 +1520,9 @@ mod windows_impl {
         let mut out: Vec<SpectrumPeak> = roots
             .into_iter()
             .map(|(i, _)| {
-                let (ri, rv) = interpolate_peak(&v, i, n);
-                SpectrumPeak { hz: bin_hz * ri, db: rv }
+                let v = [db(power[i - 1]), db(power[i]), db(power[i + 1])]; // min_bin >= 1, max_bin <= n - 1
+                let (d, rv) = interpolate_peak(&v, 1, 3);
+                SpectrumPeak { hz: bin_hz * (i as f32 + (d - 1.0)), db: rv }
             })
             .collect();
         out.sort_by(|a, b| b.db.partial_cmp(&a.db).unwrap_or(std::cmp::Ordering::Equal));
@@ -1620,6 +1646,7 @@ mod windows_impl {
         hires_peaks: Arc<AtomicBool>,   // live-toggleable; picks PEAK_MIN_SEPARATION_OCTAVES(_HIGH_RES)
                                         // and PEAK_MAX_RANGE_DB(_HIGH_RES) at snapshot time — a
                                         // separate choice from the window size (see `start`'s doc)
+        idle_done: bool,           // the idle fade is over (`decay_idle`)
         fresh: bool,               // avg_power changed since the last `take_fresh` — see its doc
     }
 
@@ -1795,6 +1822,7 @@ mod windows_impl {
                 harmonic_fold,
                 hires_peaks: Arc::new(AtomicBool::new(false)),
                 fresh: false,
+                idle_done: false,
             }
         }
 
@@ -1859,6 +1887,7 @@ mod windows_impl {
                         *avg += a * (c.norm_sqr() - *avg);
                     }
                     self.fresh = true;
+                    self.idle_done = false;
                 }
                 // One bulk removal instead of `fft_hop` individual `pop_front` calls — same net
                 // effect (each call's own bookkeeping — wraparound index math, capacity checks —
@@ -1872,9 +1901,20 @@ mod windows_impl {
 
         /// Fade the stored power toward the floor — called on an emit tick with no fresh audio, so the
         /// spectrum decays during silence instead of freezing at its last values.
+        /// Ends in true zero once every bin is under the display's floor (SPEC_FLOOR); nothing
+        /// changes from there until audio comes back.
         fn decay_idle(&mut self) {
+            if self.idle_done {
+                return;
+            }
+            let mut loudest = 0.0f32;
             for p in self.avg_power.iter_mut() {
                 *p *= SPEC_IDLE_DECAY;
+                loudest = loudest.max(*p);
+            }
+            if loudest < IDLE_DONE_POWER {
+                self.avg_power.fill(0.0);
+                self.idle_done = true;
             }
             self.fresh = true;
         }
@@ -2193,6 +2233,102 @@ mod windows_impl {
         }
     }
 
+    /// One loudness reading: its last value, when it was worked out, and whether there has been
+    /// audio since.
+    struct Reading {
+        value: f64,
+        at: Option<Instant>,
+        stale: bool,
+    }
+
+    impl Reading {
+        fn new(value: f64) -> Self {
+            Self { value, at: None, stale: false }
+        }
+
+        /// Work it out again at `now`, if there's something new in it and `every` is up.
+        fn update(&mut self, now: Instant, every: Duration, read: impl FnOnce() -> f64) {
+            if self.stale && self.at.is_none_or(|t| now.duration_since(t) >= every) {
+                self.value = read();
+                self.at = Some(now);
+                self.stale = false;
+            }
+        }
+    }
+
+    /// The loudness readings, fed and read through here.
+    ///
+    /// `ebur128` keeps the last 3 s of filtered samples and sums the squares of a whole window each
+    /// time it's asked for one: momentary and short-term on every tick added up each sample some 200
+    /// times over (measured: 1.1% of a core at 48 kHz, against 0.05% for the filtering itself). So
+    /// it's asked for each [`LOUDNESS_BLOCK_MS`] block once, and the windows are summed from those.
+    struct Loudness {
+        blocks: [f64; SHORT_TERM_BLOCKS], // each block's mean energy, a ring; zero before any audio
+        next: usize,                      // the ring's oldest block, written next
+        filled: usize,                    // frames measured of the block still filling up
+        integrated: Reading,
+        range: Reading,
+    }
+
+    impl Default for Loudness {
+        fn default() -> Self {
+            Self {
+                blocks: [0.0; SHORT_TERM_BLOCKS],
+                next: 0,
+                filled: 0,
+                integrated: Reading::new(f64::NEG_INFINITY),
+                range: Reading::new(f64::NAN),
+            }
+        }
+    }
+
+    /// BS.1770's offset from mean energy (dB) to LUFS, which `ebur128` has applied to what it returns.
+    const LUFS_OFFSET: f64 = 0.691;
+
+    impl Loudness {
+        /// Measure interleaved `frames` with `ebu`, which has to be fed only through here.
+        fn add(&mut self, ebu: &mut ebur128::EbuR128, frames: &[f32]) -> Result<(), ebur128::Error> {
+            let channels = ebu.channels() as usize;
+            let block = (ebu.rate() * LOUDNESS_BLOCK_MS / 1000) as usize;
+            let mut rest = frames;
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(rest.len().min((block - self.filled) * channels));
+                ebu.add_frames_f32(now)?;
+                rest = later;
+                self.filled += now.len() / channels;
+                if self.filled >= block {
+                    let lufs = ebu.loudness_window(LOUDNESS_BLOCK_MS)?;
+                    self.blocks[self.next] = 10f64.powf((lufs + LUFS_OFFSET) / 10.0); // -inf: zero
+                    self.next = (self.next + 1) % SHORT_TERM_BLOCKS;
+                    self.filled = 0;
+                }
+            }
+            self.integrated.stale = true;
+            self.range.stale = true;
+            Ok(())
+        }
+
+        /// LUFS over the last `n` blocks.
+        fn window(&self, n: usize) -> f64 {
+            let sum: f64 = (1..=n).map(|back| self.blocks[(self.next + SHORT_TERM_BLOCKS - back) % SHORT_TERM_BLOCKS]).sum();
+            10.0 * (sum / n as f64).log10() - LUFS_OFFSET
+        }
+
+        fn momentary(&self) -> f64 {
+            self.window(MOMENTARY_BLOCKS)
+        }
+
+        fn short_term(&self) -> f64 {
+            self.window(SHORT_TERM_BLOCKS)
+        }
+
+        /// Bring integrated and range up to date with `ebu`, once they're due.
+        fn update(&mut self, ebu: &ebur128::EbuR128, now: Instant) {
+            self.integrated.update(now, INTEGRATED_INTERVAL, || ebu.loudness_global().unwrap_or(f64::NEG_INFINITY));
+            self.range.update(now, RANGE_INTERVAL, || ebu.loudness_range().unwrap_or(f64::NAN));
+        }
+    }
+
     /// One capture session: open loopback on the (re-resolved) endpoint at its current mix format
     /// and meter until stopped (returns `Ok`) or the stream errors/invalidates (returns `Err`, so
     /// the supervisor reopens — e.g. after a sample-rate change).
@@ -2309,6 +2445,7 @@ mod windows_impl {
         let mut last_scope = Instant::now();
         let mut last_signal = Instant::now();
         let mut loudness_error_logged = false;
+        let mut loudness = Loudness::default();
 
         while !stop.load(Ordering::Relaxed) {
             let before = queue.len();
@@ -2370,7 +2507,7 @@ mod windows_impl {
             if !frames.is_empty() {
                 // Said once, not every buffer: the loudness readouts would otherwise just stop
                 // moving with nothing anywhere saying why.
-                if let Err(e) = ebu.add_frames_f32(&frames) {
+                if let Err(e) = loudness.add(&mut ebu, &frames) {
                     if !loudness_error_logged {
                         eprintln!("[cageq-monitor] loudness measurement failed, its readouts stop here: {e}");
                         loudness_error_logged = true;
@@ -2436,19 +2573,17 @@ mod windows_impl {
                 if reset_lufs.swap(false, Ordering::Relaxed) {
                     ebu.reset();
                     tp.reset_max();
+                    loudness = Loudness::default();
                 }
+                loudness.update(&ebu, now);
 
                 on_update(MeterUpdate {
                     peak_db,
                     rms_db: to_db(rms_mean_sq.sqrt() as f32),
-                    momentary_lufs: clamp_lufs(
-                        ebu.loudness_momentary().unwrap_or(f64::NEG_INFINITY),
-                    ),
-                    short_term_lufs: clamp_lufs(
-                        ebu.loudness_shortterm().unwrap_or(f64::NEG_INFINITY),
-                    ),
-                    integrated_lufs: clamp_lufs(ebu.loudness_global().unwrap_or(f64::NEG_INFINITY)),
-                    loudness_range: clamp_lu(ebu.loudness_range().unwrap_or(f64::NAN)),
+                    momentary_lufs: clamp_lufs(loudness.momentary()),
+                    short_term_lufs: clamp_lufs(loudness.short_term()),
+                    integrated_lufs: clamp_lufs(loudness.integrated.value),
+                    loudness_range: clamp_lu(loudness.range.value),
                     true_peak_max_db: to_db(tp.max()),
                     signal: last_signal.elapsed() < SILENCE_GAP,
                     bins: intensity.iter().map(|&v| round_to(v, 3)).collect(),
@@ -2486,7 +2621,8 @@ mod windows_impl {
             } else if last_spectrum.elapsed() >= SPECTRUM_INTERVAL {
                 spectrum.decay_idle();
                 let due = last_spectrum_emit.elapsed() >= SPECTRUM_IDLE_INTERVAL;
-                if signal != last_spectrum_signal || (due && spectrum.take_fresh()) {
+                let keepalive = last_spectrum_emit.elapsed() >= SPECTRUM_KEEPALIVE;
+                if signal != last_spectrum_signal || (due && spectrum.take_fresh()) || keepalive {
                     on_spectrum(spectrum.snapshot(false));
                     last_spectrum_emit = Instant::now();
                     last_spectrum_signal = false;
@@ -2530,6 +2666,112 @@ mod windows_impl {
 
         let _ = audio_client.stop_stream();
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod cheaper_readings {
+        use super::*;
+
+        /// The vectorisable sum is the plain one, at every length around a multiple of its lanes.
+        #[test]
+        fn dot_matches_the_plain_sum() {
+            for n in [0usize, 1, 7, 8, 9, 16, 31, 1000] {
+                let a: Vec<f32> = (0..n).map(|i| (i as f32 * 0.37).sin()).collect();
+                let b: Vec<f32> = (0..n).map(|i| (i as f32 * 0.11).cos()).collect();
+                let plain: f64 = a.iter().zip(&b).map(|(x, y)| f64::from(*x) * f64::from(*y)).sum();
+                assert!((f64::from(dot(&a, &b)) - plain).abs() < 1e-4, "length {n}");
+            }
+        }
+
+        fn loudness_meter(channels: u32, rate: u32) -> ebur128::EbuR128 {
+            let mode = ebur128::Mode::M | ebur128::Mode::S | ebur128::Mode::I | ebur128::Mode::LRA;
+            ebur128::EbuR128::new(channels, rate, mode).unwrap()
+        }
+
+        /// Summed from blocks, momentary and short-term are the library's own to the last bit that
+        /// matters: whenever a block has just ended, from the first one on, through level jumps and
+        /// silence, across a reset, at every usual rate and channel count, however the audio is cut up.
+        #[test]
+        fn block_loudness_matches_the_library() {
+            for (channels, rate) in [(2u32, 44_100u32), (2, 48_000), (1, 48_000), (6, 48_000), (2, 96_000), (2, 192_000)] {
+                let mut ebu = loudness_meter(channels, rate);
+                let mut l = Loudness::default();
+                let mut compared = 0;
+                let mut x = 1u32;
+                let mut at = 0usize;
+                for k in 0..900usize {
+                    if k == 600 {
+                        ebu.reset();
+                        l = Loudness::default();
+                    }
+                    let a = [0.5f32, 0.01, 0.0, 0.2][k / 70 % 4];
+                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // Every other piece ends with a block; the rest end anywhere.
+                    let block = (rate / 100) as usize;
+                    let n = if k % 2 == 0 { x as usize % (2 * block) + 1 } else { block - l.filled };
+                    let piece: Vec<f32> = (0..n * channels as usize)
+                        .map(|i| a * (((at + i / channels as usize) as f32) * 0.05 + (i % channels as usize) as f32).sin())
+                        .collect();
+                    at += n;
+                    l.add(&mut ebu, &piece).unwrap();
+                    if l.filled == 0 {
+                        for (ours, theirs) in
+                            [(l.momentary(), ebu.loudness_momentary().unwrap()), (l.short_term(), ebu.loudness_shortterm().unwrap())]
+                        {
+                            assert!(ours == theirs || (ours - theirs).abs() < 1e-6, "{channels} ch {rate} Hz, piece {k}: {ours} vs {theirs}");
+                        }
+                        compared += 1;
+                    }
+                }
+                assert!(compared >= 450, "{compared}");
+            }
+        }
+
+        /// Read at their own pace, integrated and range are the library's own, and the last audio
+        /// before a stop still reaches them.
+        #[test]
+        fn cached_loudness_ends_on_the_true_values() {
+            let mut ebu = loudness_meter(2, 48_000);
+            let mut l = Loudness::default();
+            let mut now = Instant::now();
+            for k in 0..600 {
+                let a = if k % 200 < 100 { 0.3 } else { 0.05 };
+                let block: Vec<f32> = (0..1920).map(|i| a * ((i / 2) as f32 * 0.13).sin()).collect();
+                l.add(&mut ebu, &block).unwrap();
+                now += Duration::from_millis(20);
+                l.update(&ebu, now);
+            }
+            for _ in 0..60 {
+                now += Duration::from_millis(20); // no more audio
+                l.update(&ebu, now);
+            }
+            assert_eq!(l.integrated.value, ebu.loudness_global().unwrap());
+            assert_eq!(l.range.value, ebu.loudness_range().unwrap());
+            assert!(!l.integrated.stale && !l.range.stale);
+        }
+
+        /// The idle fade ends with the display at its floor, then stops reporting changes until
+        /// there's audio again.
+        #[test]
+        fn the_idle_fade_ends() {
+            let mut sp = Spectrum::new(48_000, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.2).sin()).collect();
+            sp.push(&tone);
+            assert!(sp.take_fresh());
+            let mut steps = 0;
+            while !sp.idle_done {
+                sp.decay_idle();
+                steps += 1;
+                assert!(steps < 2000, "never ends");
+            }
+            assert!(sp.take_fresh(), "the last step is still sent");
+            let u = sp.snapshot(false);
+            assert!(u.db.iter().chain(&u.db_raw).chain(&u.peak_db).all(|&v| v == SPEC_FLOOR));
+            sp.decay_idle();
+            assert!(!sp.take_fresh());
+            sp.push(&tone);
+            assert!(sp.take_fresh() && !sp.idle_done);
+        }
     }
 
     #[cfg(test)]
