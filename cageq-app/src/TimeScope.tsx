@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { listen, emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { scopeReader, soundQuiet, workerRing } from "./streams";
+import { onPageHidden, pageHidden } from "./pageHidden";
 import { accentRgb, retuneForRelativeContrast } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS } from "./rollScope";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
@@ -320,7 +321,7 @@ export function TimeScope({
       stop();
       const { peakCv, trailCv } = makeCanvases();
       const { reader, release } = scopeReader();
-      const r = startTimeScopeRender({ trail: trailCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, accent, frameDue: frameGate() }, state());
+      const r = startTimeScopeRender({ trail: trailCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate() }, state());
       rendererRef.current = r;
       stop = () => {
         r?.stop();
@@ -333,7 +334,7 @@ export function TimeScope({
       stop = () => worker.terminate(); // until it's set up below: should that throw, `onPage` stops it
       const trail = trailCv.transferControlToOffscreen();
       const peak = peakCv.transferControlToOffscreen();
-      const init: TimeScopeWorkerIn = { type: "init", trail, peak, ring, accent, frameCap: frameCap(), hidden: document.hidden, state: state() };
+      const init: TimeScopeWorkerIn = { type: "init", trail, peak, ring, accent, frameCap: frameCap(), hidden: pageHidden(), state: state() };
       worker.postMessage(init, [trail, peak, ring]);
       // A worker that can't draw: on this page instead, on new canvases (these were handed over).
       let gaveUp = false;
@@ -351,11 +352,10 @@ export function TimeScope({
       const post = (m: TimeScopeWorkerIn) => worker.postMessage(m);
       rendererRef.current = { set: (patch) => post({ type: "set", patch }) };
       const offCap = onFrameCap((cap) => post({ type: "frameCap", cap }));
-      const onVisibility = () => post({ type: "hidden", hidden: document.hidden });
-      document.addEventListener("visibilitychange", onVisibility);
+      const offHidden = onPageHidden(() => post({ type: "hidden", hidden: pageHidden() }));
       stop = () => {
         offCap();
-        document.removeEventListener("visibilitychange", onVisibility);
+        offHidden();
         worker.terminate();
       };
     };

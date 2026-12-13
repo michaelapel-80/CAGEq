@@ -3,6 +3,7 @@ import { FrameCapRow, frameGate } from "./frameLimit";
 import { frameClock } from "./frameClock";
 import { APP_ZOOM_EVENT } from "./appZoom";
 import { soundQuiet, spectrumAt } from "./streams";
+import { pageHidden } from "./pageHidden";
 import { REST_MIN_MS, restLoop } from "./restLoop";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -1136,6 +1137,7 @@ export function EqChart({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
+      hidden: pageHidden,
       inputs: () => {
         const { eqBands, preampDb, sampleRate, model, specParams, W: vbW, H: vbH } = specDrawCtx.current;
         return [eqBands, preampDb, sampleRate, model, specParams, vbW, vbH, cv.width, cv.height, hoverRef.current, snapRequested()];

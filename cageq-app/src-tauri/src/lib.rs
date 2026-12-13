@@ -1942,31 +1942,27 @@ fn set_cache_dir_env(dir: &Path) {
 }
 
 
-/// Tell `window`'s webview whether it can be seen: not while minimised. WebView2 leaves that to the
-/// host, and wry doesn't do it — so a minimised window went on drawing its views at the display's
-/// full rate (measured: half a core, and as much GPU as on screen). Hidden, the page gets no frames
-/// and `document.hidden` is true, which the streams already allow for (streams.ts).
-fn follow_minimised(window: &tauri::WebviewWindow) {
-    #[cfg(windows)]
-    {
-        let visible = !window.is_minimized().unwrap_or(false);
-        let label = window.label().to_string();
-        let _ = window.with_webview(move |pw| {
-            let controller = pw.controller();
-            // SAFETY: plain COM calls on the live controller, on the main thread (`with_webview`).
-            // Only on a change: this runs on every step of a resize.
-            unsafe {
-                let mut was = windows_core::BOOL::default();
-                if controller.IsVisible(&mut was).is_ok() && was.as_bool() != visible {
-                    if let Err(e) = controller.SetIsVisible(visible) {
-                        eprintln!("[cageq] webview '{label}': visible({visible}) failed: {e}");
-                    }
-                }
-            }
-        });
+/// The windows last reported as minimised, by label (`tell_minimised`).
+#[derive(Default)]
+struct Minimised(std::sync::Mutex<std::collections::HashSet<String>>);
+
+/// Tell `window`'s page when it's minimised, or no longer, so its views stop drawing: WebView2 leaves
+/// following that to the host and wry doesn't do it, so a minimised window drew at the display's
+/// full rate (measured: half a core, and as much GPU as on screen). Not with the controller's
+/// `SetIsVisible`, which is made for this but slows every view switch from then on — see the
+/// frontend's pageHidden.ts. Only on a change: this runs on every step of a resize.
+fn tell_minimised(window: &tauri::Window) {
+    use tauri::{Emitter, Manager};
+    let minimised = window.is_minimized().unwrap_or(false);
+    let label = window.label();
+    let changed = match window.state::<Minimised>().0.lock() {
+        Ok(mut set) if minimised => set.insert(label.to_string()),
+        Ok(mut set) => set.remove(label),
+        Err(_) => return,
+    };
+    if changed {
+        let _ = window.emit("window-minimised", serde_json::json!({ "label": label, "minimised": minimised }));
     }
-    #[cfg(not(windows))]
-    let _ = window;
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2013,20 +2009,21 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .manage(Minimised::default()) // before any window: it can be resized before `setup` runs
         // Release a destroyed webview's stream channels. Without this the closed pop-out scope
         // window's channel stays subscribed forever and its ~20 KB/frame payloads pile up in
         // Tauri's `ChannelDataIpcQueue` — a ~1 MB/s leak in *this* process, see `StreamSubs`.
         .on_window_event(|window, event| {
             // Minimising comes as a resize, and so does coming back.
             if matches!(event, tauri::WindowEvent::Resized(_)) {
-                use tauri::Manager;
-                if let Some(w) = window.get_webview_window(window.label()) {
-                    follow_minimised(&w);
-                }
+                tell_minimised(window);
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager;
                 drop_subs(&window.state::<StreamSubs>(), window.label());
+                if let Ok(mut set) = window.state::<Minimised>().0.lock() {
+                    set.remove(window.label()); // a pop-out opened again starts out visible
+                }
                 // Backend-side guarantee that closing the tone-generator window always stops
                 // playback, independent of whether that window's own React cleanup gets to run
                 // (per the comment above, it may not) — the frontend's own stop-on-close is a

@@ -9,6 +9,7 @@ import { fcHue } from "./fcColor";
 import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
 import { soundQuiet, spectrumAt } from "./streams";
+import { pageHidden } from "./pageHidden";
 import { REST_MIN_MS, restLoop } from "./restLoop";
 import { accentRgb, createPhosphor, retuneForRelativeContrast, settleMs, substepWeights } from "./phosphor";
 import { sampleSmooth } from "./spline";
@@ -1044,6 +1045,7 @@ export function SpectrumScope({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
+      hidden: pageHidden,
       inputs: () => [paramsRef.current, eqRef.current, cv.width, cv.height, hoverRef.current, snapRequested()],
       settleMs: () => Math.max(REST_MIN_MS, settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab])),
     });

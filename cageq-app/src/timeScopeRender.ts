@@ -268,8 +268,8 @@ export type TimeScopeEnv = {
   take: (now: number) => ScopeTake;
   /** Whether there's no sound at this time (ScopeClock's `quiet`): the loop rests once the picture settled. */
   quiet: (now: number) => Quiet;
-  /** The page is hidden (RestLoopOptions' `hidden`), where the loop doesn't run on it. */
-  hidden?: () => boolean;
+  /** The window can't be seen (RestLoopOptions' `hidden`). */
+  hidden: () => boolean;
   accent: readonly [number, number, number];
   frameDue: (now: number) => boolean;
   /** Where warnings go: a worker's console isn't the page's, so the worker forwards them. */

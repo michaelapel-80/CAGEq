@@ -13,6 +13,8 @@
  * No imports and nothing of the page's: the render worker uses it too.
  */
 const REST_POLL_MS = 16;
+/** The same while the window can't be seen, where a frame or two later makes no difference. */
+const HIDDEN_POLL_MS = 100;
 /** The least to go on for after the last sound: the readings' own fall (marks, the idle spectrum). */
 export const REST_MIN_MS = 5000;
 
@@ -26,9 +28,9 @@ export type RestLoopOptions = {
   inputs: () => readonly unknown[];
   /** How long the picture goes on changing after the last sound or change, ms. */
   settleMs: () => number;
-  /** The page can't be seen, where the loop has to ask: a worker's goes on getting frames when its
-   *  page is hidden (the page's own loops don't). */
-  hidden?: () => boolean;
+  /** The window can't be seen (pageHidden.ts). The loop has to ask: a minimised window goes on
+   *  getting frames, and so does a worker's. */
+  hidden: () => boolean;
   /** Drawn on again after its WebGL context was lost and restored. */
   canvas: EventTarget;
 };
@@ -51,12 +53,13 @@ export function restLoop(o: RestLoopOptions): () => void {
     const quiet = o.quiet(performance.now());
     if (!same || !quiet || quiet !== seenQuiet) settled = 0;
     seenQuiet = quiet;
-    return o.hidden?.() === true || settled > o.settleMs();
+    return settled > o.settleMs();
   };
   const next = () => {
-    if (atRest()) {
+    const hidden = o.hidden(); // then the picture and the settling stay where they are
+    if (hidden || atRest()) {
       last = NaN;
-      timer = setTimeout(next, REST_POLL_MS);
+      timer = setTimeout(next, hidden ? HIDDEN_POLL_MS : REST_POLL_MS);
     } else raf = requestAnimationFrame(frame);
   };
   const frame = (ts: number) => {

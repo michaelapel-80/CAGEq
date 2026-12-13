@@ -4,6 +4,7 @@ import { frameClock } from "./frameClock";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { meterStream, scopeReader, soundQuiet, type MeterData } from "./streams";
+import { pageHidden } from "./pageHidden";
 import { REST_MIN_MS, restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
 import { accentRgb, createPhosphor, createPhosphorColumn, excitationShowing, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
@@ -578,6 +579,7 @@ export function Meter({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
+      hidden: pageHidden,
       inputs: () => [paramsRef.current, cv.width, cv.height],
       settleMs: () => Math.max(REST_MIN_MS, settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab])),
     });

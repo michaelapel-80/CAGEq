@@ -6,6 +6,7 @@ import { listen, emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { type Band, type FadingInverse, type ResponseModel, retargetFadingInverse, stepFadingInverse } from "./biquad";
 import { scopeReader, soundQuiet } from "./streams";
+import { pageHidden } from "./pageHidden";
 import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
 import { accentRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
@@ -658,6 +659,7 @@ export function Vectorscope({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
+      hidden: pageHidden,
       inputs: () => [paramsRef.current, cv.width, beamScale(fillRef.current, sideRef.current)],
       settleMs: () => settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab]),
     });
