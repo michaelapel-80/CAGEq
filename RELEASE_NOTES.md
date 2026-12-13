@@ -1,5 +1,9 @@
-Uses far less power when nothing is playing or the window is minimised.
-The notes for 0.23.1 and 0.23.0 are below.
+Fixes a stutter in 0.23.2 when switching views. The notes for 0.23.2, 0.23.1 and 0.23.0 are below.
+
+- **Fixed:** once the window had been minimised, every switch between Eq, Spectrum and Scope froze the
+  instruments for a moment, until CAGEq was restarted. A minimised window still stops drawing.
+
+**0.23.2:** Uses far less power when nothing is playing or the window is minimised.
 
 - **Improved:** the instruments stop drawing once there's no sound and their trails have faded, and
   start again as soon as there is. Until now, silence cost as much processor and graphics time as
