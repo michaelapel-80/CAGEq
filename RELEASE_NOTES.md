@@ -1,5 +1,16 @@
-Smoother motion on the spectrum analyzer.
-The notes for 0.23.0 are below.
+Uses far less power when nothing is playing or the window is minimised.
+The notes for 0.23.1 and 0.23.0 are below.
+
+- **Improved:** the instruments stop drawing once there's no sound and their trails have faded, and
+  start again as soon as there is. Until now, silence cost as much processor and graphics time as
+  music; now it costs next to nothing.
+- **Improved:** a minimised window no longer goes on drawing in the background.
+- **Improved:** the loudness readings and the spectrum take less processor time. The loudness
+  readings also no longer cost more the longer CAGEq has been running.
+- **Fixed:** the level meter's peak mark no longer creeps down a little after a short peak. It stays
+  put, then falls in one go.
+
+**0.23.1:** Smoother motion on the spectrum analyzer.
 
 - **Improved:** the spectrum analyzer draws its motion as one continuous smear, as the oscilloscope has
   since 0.23.0. Before, a fast rise or fall left a stack of separate lines, further apart the bigger
