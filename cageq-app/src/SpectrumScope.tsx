@@ -3,6 +3,7 @@ import { FrameCapRow, frameGate } from "./frameLimit";
 import { frameClock } from "./frameClock";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { PeakPersistence, type Peak } from "./peakPersist";
 import { listen, emit } from "@tauri-apps/api/event";
 import { composedCurveDb, type FadingCurve, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
 import { fcHue } from "./fcColor";
@@ -310,7 +311,7 @@ type TrackedPeak = { hz: number; db: number; lastSeen: number };
  * follow [but] the readout should still be frequency sorted") — is display position:
  * `SlotAssignment` pins a band to a fixed slot index because that index is a real ramp target
  * something else depends on. Nothing downstream depends on which *chip* a peak lands in — the
- * crosses on the tube are positioned independently, straight from the backend list, not from this
+ * crosses on the tube are positioned independently, straight from the picked list, not from this
  * — so there is no reason to trade the readout's left-to-right readability for a stability
  * property nothing needs. Sorting fresh each tick doesn't reintroduce the original jumping either:
  * a flickering peak is bridged by the hold instead of vanishing and reappearing, so its neighbours'
@@ -648,8 +649,11 @@ export function SpectrumScope({
     // upload each time, a real contributor to the GPU-memory growth diagnosed earlier this session).
     let gradKey = "";
     let grad: CanvasGradient | null = null;
-    // The peaks re-picked on undistorted levels, and the spectrum and correction they came from —
-    // see where they're picked.
+    // The peaks picked from the candidates that have lasted (`persist`, see peakPersist.ts), and the
+    // spectrum and correction they came from — see where they're picked.
+    const persist = new PeakPersistence();
+    let lasting: Peak[] = [];
+    let lastingFrom: SpectrumData | null = null;
     let picked: { hz: number; db: number }[] = [];
     let pickedFrom: SpectrumData | null = null;
     let pickedWith: Float64Array | null = null;
@@ -687,7 +691,7 @@ export function SpectrumScope({
     // Same bins' *true* linear-FFT level (`peak_db` — max within the bin's span, not the
     // Gaussian-weighted density average `db`/vScratch uses) — one-to-one with vScratch, read only
     // for the hover cursor's numeric readout below (the peak readout reads the backend's own
-    // already-refined per-peak level, `s.peaks`, instead). The two exist because they answer
+    // already-refined per-peak level, from `s.peak_candidates`, instead). The two exist because they answer
     // different questions: vScratch is "what does the spectral *density* look like" (correct shape
     // for broadband content, ~19dB-droops a swept tone by design — see `gaussian_power`'s doc in
     // cageq-monitor), pScratch is "what is the actual level right here" (correct for an isolated
@@ -860,8 +864,8 @@ export function SpectrumScope({
 
         // Peak crosses: recomputed and redrawn every frame (not throttled — see below), so they
         // track the live trace exactly as fluidly as the trace itself does. (Layer already cleared
-        // above, unconditionally.) Peaks themselves are backend-computed (`s.peaks`,
-        // `cageq-monitor::find_peaks`, on the raw linear spectrum, independent of either display
+        // above, unconditionally.) Peak candidates themselves are backend-computed
+        // (`s.peak_candidates`, `cageq-monitor::peak_candidates`, on the raw linear spectrum, independent of either display
         // axis) — this used to run client-side on `vScratch` (the log-binned, Gaussian-smoothed
         // curve), which produced wildly wrong frequencies at the top of the spectrum; see that
         // function's own doc. `hzToFrac` inverts whichever axis the curve itself is drawn on (log
@@ -870,41 +874,46 @@ export function SpectrumScope({
         const lnF0 = Math.log(s.f_min);
         const lnSpan = Math.log(s.f_max) - lnF0;
         const hzToFrac = (hz: number) => (p.linear ? (hz - s.f_min) / (s.f_max - s.f_min) : (Math.log(hz) - lnF0) / lnSpan);
-        // The backend has no notion of "undistort" — its peaks are picked on the raw, post-EQ
-        // spectrum. When undistort is on, the drawn curve subtracts `corr` (the EQ's own response)
-        // to show the reconstructed pre-EQ signal, so the pick is repeated here on corrected
-        // levels: each candidate's level minus `corr`, interpolated into `corr`'s bins the same way
-        // the hover cursor's own dB readout is, below. Adjusting only the backend's picks used to
-        // be enough on the assumption that an EQ is smooth next to real peaks, but a pulse train's
-        // neighbouring harmonics are a fraction of a dB apart, so any EQ slope across them decided
-        // which one won, and the cross landed off the top the corrected curve shows (matching in
-        // Dry, which has nothing to correct). Redone only when the spectrum or the correction
-        // changes, not every frame.
-        let peaks = s.peaks ?? [];
-        if (corr) {
-          if (s !== pickedFrom || corr !== pickedWith) {
-            const cands = (s.peak_candidates ?? []).map((pk) => {
-              const fi = Math.max(0, Math.min(n - 1, hzToFrac(pk.hz) * (n - 1)));
-              const i0 = Math.floor(fi);
-              const i1 = Math.min(n - 1, i0 + 1);
-              const t = fi - i0;
-              return { hz: pk.hz, db: pk.db - (corr[i0] * (1 - t) + corr[i1] * t) };
-            });
-            picked = pickPeaks(cands, s.peak_separation_octaves);
-            pickedFrom = s;
-            pickedWith = corr;
+        // Picked here, not taken from the backend's own `peaks`: only from the candidates that have
+        // lasted a few updates (`persist`, see peakPersist.ts), so a blip the fading trace barely
+        // shows gets no cross. And on corrected levels while undistort is on: the backend has no
+        // notion of it and picks on the raw, post-EQ spectrum, while the drawn curve subtracts
+        // `corr` (the EQ's own response) to show the pre-EQ signal. Correcting only the backend's
+        // picks used to be enough on the assumption that an EQ is smooth next to real peaks, but a
+        // pulse train's neighbouring harmonics are a fraction of a dB apart, so any EQ slope across
+        // them decided which one won, and the cross landed off the top the corrected curve shows.
+        // Redone only when the spectrum or the correction changes, not every frame.
+        if (s !== pickedFrom || corr !== pickedWith) {
+          if (s !== lastingFrom) {
+            lasting = persist.update(s.peak_candidates ?? []);
+            lastingFrom = s;
           }
-          peaks = picked;
+          const cands = lasting.map((pk) => {
+            if (!corr) return { hz: pk.hz, db: pk.db };
+            const fi = Math.max(0, Math.min(n - 1, hzToFrac(pk.hz) * (n - 1)));
+            const i0 = Math.floor(fi);
+            const i1 = Math.min(n - 1, i0 + 1);
+            const t = fi - i0;
+            return { hz: pk.hz, db: pk.db - (corr[i0] * (1 - t) + corr[i1] * t) };
+          });
+          picked = pickPeaks(cands, s.peak_separation_octaves);
+          pickedFrom = s;
+          pickedWith = corr;
         }
+        const peaks = picked;
         if (peaks.length) {
           markCtx.strokeStyle = PEAK_MARK_COLOR;
           markCtx.lineWidth = Math.max(1, H / REF_SIZE) * 1.5;
           const r = Math.max(3, H * 0.018); // cross arm length
           markCtx.beginPath();
           for (const pk of peaks) {
-            const frac = Math.max(0, Math.min(1, (pk.db - p.floor) / (SPEC_TOP_DB - p.floor)));
+            // On the drawn curve, not at the peak's own level: the readout gives that (a tone's true
+            // level), but the curve reads a low tone lower (with Tilt "RTA", ~10 dB at 20 Hz; see
+            // `db_raw`'s doc in cageq-monitor), so at the peak's level a cross floated over nothing.
             const x = hzToFrac(pk.hz) * W;
-            const y = plotBot - frac * (plotBot - plotTop);
+            const ci = Math.max(0, Math.min(count, x / dx));
+            const c0 = Math.min(count - 1, Math.floor(ci));
+            const y = Math.max(plotTop, Math.min(plotBot, easeY[c0] + (easeY[c0 + 1] - easeY[c0]) * (ci - c0)));
             markCtx.moveTo(x - r, y);
             markCtx.lineTo(x + r, y);
             markCtx.moveTo(x, y - r);
@@ -953,6 +962,7 @@ export function SpectrumScope({
         // from a clean slate rather than let a stale tracked peak claim whatever turns up first.
         hadPeak = false;
         tracked = [];
+        persist.reset();
         for (let j = 0; j < PEAK_COUNT; j++) {
           const slot = peakSlotRefs.current[j];
           const hzSpan = peakHzRefs.current[j];
@@ -1018,7 +1028,7 @@ export function SpectrumScope({
           // vScratch: the true (undiluted) linear-FFT level at the cursor, not the density-
           // smoothed one the trace is drawn from — the same distinction `SpectrumUpdate::peak_db`'s
           // own doc makes, though the peak readout itself now reads the backend's already-refined
-          // per-peak level (`s.peaks`) directly rather than this array.
+          // per-peak level (`s.peak_candidates`) directly rather than this array.
           const fi = hoverFrac * (n - 1);
           const i0 = Math.floor(fi);
           const i1 = Math.min(n - 1, i0 + 1);
