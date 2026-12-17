@@ -815,6 +815,8 @@ function App() {
   //   impulse  — impulse-response decay
   //   spectrum — clean live FFT spectrum analyzer, no filter curves
   //   scope    — stereo vectorscope (X-Y goniometer) + time-domain trace of the live loopback
+  // Whether the spectrum view's frequency axis is linear (its own setting), for the tone's probe line.
+  const [specLinear, setSpecLinear] = useState(false);
   const [chartView, setChartView] = useState<"eq" | "impulse" | "spectrum" | "scope">("eq");
   const impulseView = chartView === "impulse";
   const spectrumView = chartView === "spectrum";
@@ -3552,6 +3554,7 @@ function App() {
                         onHarmonicFoldChange={setSpecHarmonicFold}
                         hiResPeaks={specHiResPeaks}
                         onHiResPeaksChange={setSpecHiResPeaks}
+                        onLinearChange={setSpecLinear}
                       />
                     ) : (
                       <EqChart
@@ -3592,6 +3595,7 @@ function App() {
                     )}
                     {(chartView === "eq" || spectrumView) && (
                       <ToneProbe
+                        linear={spectrumView && specLinear}
                         onInsert={insertToneBand}
                         insertDisabled={dryActive || autoEqView || atMaxBands()}
                         insertDisabledTitle={atMaxBands() ? tr("errors.tooManyBands", { max: MAX_BANDS }) : tr("tone.insertNeedsStage")}

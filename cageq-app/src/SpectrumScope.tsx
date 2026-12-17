@@ -407,6 +407,7 @@ export function SpectrumScope({
   onHarmonicFoldChange,
   hiResPeaks,
   onHiResPeaksChange,
+  onLinearChange,
 }: {
   /** The peak readout renders (via portal) into this element instead of inline below the tube —
    *  same mechanism, and the same element, as EqChart's own `legendHost` (App.tsx's
@@ -456,6 +457,8 @@ export function SpectrumScope({
    *  longer than the default, which no longer makes sense now that the window is stepless. */
   hiResPeaks?: boolean;
   onHiResPeaksChange?: (v: boolean) => void;
+  /** Its frequency axis turned linear or back to log: the tone's probe line (ToneProbe) follows. */
+  onLinearChange?: (linear: boolean) => void;
 }) {
   const { t } = useTranslation();
   // Ref'd on `.vs-screen` (the CRT box itself), not the outer wrap — the wrap also hosts the
@@ -502,6 +505,7 @@ export function SpectrumScope({
   const [tuning, setTuning] = useState(false);
   const paramsRef = useRef(params);
   paramsRef.current = params;
+  useEffect(() => onLinearChange?.(params.linear), [params.linear, onLinearChange]);
   // Refreshed every render, read fresh each frame inside the mount-once rAF loop below — same
   // pattern as `paramsRef`.
   const sampleRateRef = useRef(sampleRate);

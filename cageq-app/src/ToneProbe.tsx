@@ -60,7 +60,7 @@ export function ToneToggle({ device }: { device: string | null }) {
 
 /**
  * The tone's probe line over the Eq and Spectrum views (both draw the same full-bleed 20 Hz –
- * 20 kHz log axis, so one overlay serves both). Everything but the grip and the readout lets the
+ * 20 kHz axis, so one overlay serves both: log, or linear where the spectrum is set to it). Everything but the grip and the readout lets the
  * pointer through, so the chart underneath keeps every gesture it had.
  *
  * Tuned only by the grip on the frequency axis (dragged, or ←/→ while focused) and the readout's
@@ -68,11 +68,14 @@ export function ToneToggle({ device }: { device: string | null }) {
  * The grip sends each move with its event's own `timeStamp` (see toneStore).
  */
 export function ToneProbe({
+  linear = false,
   onInsert,
   insertDisabled,
   insertDisabledTitle,
   onDetach,
 }: {
+  /** The chart underneath has a linear frequency axis (the spectrum's setting). */
+  linear?: boolean;
   /** Add a narrow band at the tone's frequency: a boost (+1) or a cut (-1). */
   onInsert: (sign: 1 | -1) => void;
   insertDisabled?: boolean;
@@ -98,14 +101,14 @@ export function ToneProbe({
   }, [on]);
 
   if (!on) return null;
-  const x = hzToFrac(hz);
+  const x = hzToFrac(hz, linear);
   const frac = (clientX: number) => {
     const r = boxRef.current!.getBoundingClientRect();
     return (clientX - r.left) / r.width;
   };
 
   // The noise band's extent, shaded around the line.
-  const band = noise ? [hzToFrac(hz * 2 ** (-TONE_NOISE_BAND / 2)), hzToFrac(hz * 2 ** (TONE_NOISE_BAND / 2))] : null;
+  const band = noise ? [hzToFrac(hz * 2 ** (-TONE_NOISE_BAND / 2), linear), hzToFrac(hz * 2 ** (TONE_NOISE_BAND / 2), linear)] : null;
 
   return (
     <div className="tp" ref={boxRef}>
@@ -141,7 +144,7 @@ export function ToneProbe({
         }}
         onPointerMove={(e) => {
           if (drag.current == null) return;
-          tone.retune(fracToHz(frac(e.clientX) - drag.current), e.timeStamp);
+          tone.retune(fracToHz(frac(e.clientX) - drag.current, linear), e.timeStamp);
         }}
         onPointerUp={() => {
           drag.current = null;

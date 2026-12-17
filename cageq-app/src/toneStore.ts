@@ -164,8 +164,14 @@ export function useTone(): ToneState {
   return useSyncExternalStore(tone.subscribe, tone.get);
 }
 
-/** Frequency ↔ position along the charts' shared log axis (20 Hz – 20 kHz, full bleed). */
+/** Frequency ↔ position along the charts' frequency axis (20 Hz – 20 kHz, full bleed): log, as
+ *  both charts draw it, or `linear`, as the spectrum can. */
 const LN_MIN = Math.log(TONE_HZ_MIN);
 const LN_SPAN = Math.log(TONE_HZ_MAX) - LN_MIN;
-export const hzToFrac = (hz: number) => (Math.log(clampHz(hz)) - LN_MIN) / LN_SPAN;
-export const fracToHz = (x: number) => clampHz(Math.exp(LN_MIN + Math.min(1, Math.max(0, x)) * LN_SPAN));
+const SPAN = TONE_HZ_MAX - TONE_HZ_MIN;
+export const hzToFrac = (hz: number, linear = false) =>
+  linear ? (clampHz(hz) - TONE_HZ_MIN) / SPAN : (Math.log(clampHz(hz)) - LN_MIN) / LN_SPAN;
+export const fracToHz = (x: number, linear = false) => {
+  const f = Math.min(1, Math.max(0, x));
+  return clampHz(linear ? TONE_HZ_MIN + f * SPAN : Math.exp(LN_MIN + f * LN_SPAN));
+};
