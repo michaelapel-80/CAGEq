@@ -3,7 +3,9 @@ import { FrameCapRow, frameGate } from "./frameLimit";
 import { frameClock } from "./frameClock";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { PeakPersistence, type Peak } from "./peakPersist";
+import { findSeries, markOnCurve } from "./harmonicSeries";
+import { PeakPersistence } from "./peakPersist";
+import { noteName, PEAK_COUNT, pickEntries, RoleMemory, trackPeaks, type PeakEntry, type TrackedPeak } from "./peakReadout";
 import { listen, emit } from "@tauri-apps/api/event";
 import { composedCurveDb, type FadingCurve, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
 import { fcHue } from "./fcColor";
@@ -33,7 +35,7 @@ import { fmtReadoutHz, fmtSnappedHz, noteShift, snapBin, snapRequested, snapSpan
 // hadn't been tried against yet; confirmed live to fit better than expected, so enabled by default
 // (see DEFAULTS for the numbers since linear light).
 // `linear` picks SpectrumUpdate's linear-axis bins (`db_lin`/`peak_db_lin`, constant-Hz spacing)
-// over the default log ones — pure per-viewer display choice, unlike `fftSize`/`harmonicFold`
+// over the default log ones — pure per-viewer display choice, unlike `fftSize`
 // (App.tsx-owned, since those are enforced by the one shared backend monitor): the backend always
 // computes both, so two open views can independently pick their own axis with no coordination
 // needed at all. Off by default — log is still the right axis for reading a tonal correction
@@ -237,12 +239,12 @@ const FREQ_TICKS_LIN = [20, 2000, 4000, 6000, 8000, 10000, 12000, 14000, 16000, 
 // hermiteTangent/traceSmooth moved to spline.ts — EqChart's spectrum backdrop grew the same
 // per-bin-staircase-visible-as-jagged problem this trace solved and now shares the fix.
 
-// Up to this many peaks are ever shown/marked — a handful more than one but still scannable at a
-// glance without crowding the readout row or the tube itself.
-const PEAK_COUNT = 5;
 // #e6a23c — the same amber TimeScope's peak-hold lines use (see PEAK_LINE_ALPHA there), so a
 // "peak" reads as the same colour wherever this app marks one.
 const PEAK_MARK_COLOR = "rgba(230,162,60,0.9)";
+// A harmonic's cross: the same colour, fainter and smaller, so the fundamentals lead.
+const HARMONIC_MARK_COLOR = "rgba(230,162,60,0.7)";
+const HARMONIC_MARK_SCALE = 0.75;
 // Plain cool white, not the peak amber — the hover cursor is a *reading tool*, not a detected
 // feature, so it deliberately doesn't compete visually with a genuine peak cross.
 const CURSOR_LINE_COLOR = "rgba(230,240,255,0.55)";
@@ -251,120 +253,6 @@ const CURSOR_LINE_COLOR = "rgba(230,240,255,0.55)";
 // threshold) reads as more of a glitch than a fixed-width dash sitting there quietly does.
 const PEAK_PLACEHOLDER_HZ = "--- Hz";
 const PEAK_PLACEHOLDER_DB = "--- dB";
-// How close (in octaves) a candidate has to land to a tracked peak's last-known frequency to count
-// as "the same peak, still there" rather than an unrelated one — see `trackPeaks`. Peak detection
-// itself (prominence, the noise gate, harmonic folding, minimum separation) now runs backend-side
-// (`cageq-monitor::find_peaks`, on the raw linear spectrum — see its own doc for why: this used to
-// run here, on the log-binned display curve, and produced wildly wrong frequencies at the top of
-// the spectrum), so this is deliberately the *tighter* of the backend's two resolution-dependent
-// minimum separations (0.25 octaves at high-res), halved — safe in both modes rather than needing
-// its own resolution branch just for this one derived tracking parameter. Loose enough to track a
-// real peak's own frame-to-frame jitter (bin quantisation, a slow glide/vibrato), which is far
-// smaller than that gap.
-const PEAK_TRACK_MATCH_OCTAVES = 0.125;
-// How long a tracked peak survives after nothing matches it before it's actually dropped — long
-// enough to bridge an ordinary flicker right at a detection threshold (prominence, the noise gate,
-// octave separation — a real peak sitting near any of those can wink out for a frame or two without
-// the underlying content changing at all), short enough that a peak genuinely gone stops being
-// reported promptly. In the same neighbourhood as cageq-monitor's own `PEAK_HOLD` (350ms) for a
-// consistent feel — not the same value, since that one holds a meter *level*, this one holds an
-// *identity*, but both answer "how long does a peak reading outlive the instant that produced it".
-const PEAK_TRACK_HOLD_MS = 400;
-
-/** `cageq-monitor::pick_peaks`, repeated on EQ-corrected levels (see the call site): the loudest
- *  `PEAK_COUNT` of `candidates`, each at least `separationOctaves` from every louder pick, then
- *  ascending by frequency. Keep the two alike. Sorts `candidates` in place. */
-function pickPeaks(candidates: { hz: number; db: number }[], separationOctaves: number): { hz: number; db: number }[] {
-  candidates.sort((a, b) => b.db - a.db);
-  const picked: { hz: number; db: number }[] = [];
-  for (const c of candidates) {
-    if (picked.length >= PEAK_COUNT) break;
-    if (picked.some((p) => Math.abs(Math.log2(c.hz / p.hz)) < separationOctaves)) continue;
-    picked.push(c);
-  }
-  return picked.sort((a, b) => a.hz - b.hz);
-}
-
-/** A peak's identity across frames — its last-known frequency/level and when it last actually
- *  matched something in a fresh backend `peaks` list — kept by `trackPeaks`, independent of which
- *  readout chip it happens to be drawn into on any given tick (there is no fixed chip↔peak binding
- *  at all — see `trackPeaks`'s own doc for why). */
-type TrackedPeak = { hz: number; db: number; lastSeen: number };
-
-/** Update `tracked` against this tick's raw backend `peaks` (`SpectrumUpdate.peaks`,
- *  `cageq-monitor::find_peaks`) and return the peaks that should be shown right now, sorted
- *  ascending by frequency — always left-to-right in the order a reader scans the axis, exactly
- *  like the backend's own list order.
- *
- * The backend has no memory across snapshots: it recomputes the whole peak set from nothing every
- * time, and a real peak sitting near any of its thresholds (prominence, the noise gate, minimum
- * separation) can wink out for a frame or two. The readout used to map chip `j` straight to
- * `peaks[j]`, so a single flickering peak made *every other* chip's content jump too, not just its
- * own — reported live as the readout "shuffling" on ordinary, momentary content.
- *
- * The identity-matching idea is the same one already shipped for CAGEq's own live EQ push
- * (`SlotAssignment` in `cageq-apo-backend`): a tracked peak within `PEAK_TRACK_MATCH_OCTAVES` of a
- * candidate is the same peak, continuing; one nothing matches keeps existing (still reported, at
- * its last-known level — see the loop below) for `PEAK_TRACK_HOLD_MS` before it's actually dropped;
- * a genuinely new candidate starts a new tracked peak. Where this deliberately *diverges* from
- * `SlotAssignment` — first tried the same way, then corrected live ("it's visually harder to
- * follow [but] the readout should still be frequency sorted") — is display position:
- * `SlotAssignment` pins a band to a fixed slot index because that index is a real ramp target
- * something else depends on. Nothing downstream depends on which *chip* a peak lands in — the
- * crosses on the tube are positioned independently, straight from the picked list, not from this
- * — so there is no reason to trade the readout's left-to-right readability for a stability
- * property nothing needs. Sorting fresh each tick doesn't reintroduce the original jumping either:
- * a flickering peak is bridged by the hold instead of vanishing and reappearing, so its neighbours'
- * relative order — and hence position — never has to move for it; position only changes when the
- * tracked *set* genuinely changes (a peak truly arriving or, after its hold expires, truly
- * leaving), which is exactly when a reader would expect the row to move. */
-function trackPeaks(
-  tracked: TrackedPeak[],
-  peaks: { hz: number; db: number }[],
-  now: number,
-  matchOctaves: number,
-): TrackedPeak[] {
-  const used = new Array(peaks.length).fill(false);
-
-  // 1) Match each already-tracked peak to the closest still-unclaimed candidate, if one is near
-  // enough to trust as "the same peak". Closest, not merely first-within-tolerance, so two tracked
-  // peaks that both drifted toward the same gap don't race for whichever candidate they see first.
-  for (const t of tracked) {
-    let best = -1;
-    let bestDist = matchOctaves;
-    for (let k = 0; k < peaks.length; k++) {
-      if (used[k]) continue;
-      const dist = Math.abs(Math.log2(peaks[k].hz / t.hz));
-      if (dist < bestDist) {
-        best = k;
-        bestDist = dist;
-      }
-    }
-    if (best >= 0) {
-      used[best] = true;
-      t.hz = peaks[best].hz;
-      t.db = peaks[best].db;
-      t.lastSeen = now;
-    }
-    // else: left exactly as it was, level included — a held reading freezes at its last-known
-    // level for the (short, PEAK_TRACK_HOLD_MS) grace period rather than tracking anything live,
-    // since there's no local bin array left to re-read a fresher value from.
-  }
-
-  // 2) Drop whatever nothing has matched for too long.
-  const next = tracked.filter((t) => now - t.lastSeen <= PEAK_TRACK_HOLD_MS);
-
-  // 3) Whatever candidate is still unclaimed is a genuinely new peak — track it too, up to
-  // PEAK_COUNT tracked at once (a peak beyond that simply doesn't get a chip this cycle).
-  for (let k = 0; k < peaks.length; k++) {
-    if (used[k]) continue;
-    if (next.length >= PEAK_COUNT) break;
-    next.push({ hz: peaks[k].hz, db: peaks[k].db, lastSeen: now });
-  }
-
-  next.sort((a, b) => a.hz - b.hz);
-  return next;
-}
 
 /**
  * CRT-styled spectrum analyzer — the "Spectrum" chart view's own instrument (named "Monitor"
@@ -404,10 +292,6 @@ export function SpectrumScope({
   sampleRate,
   fftSize,
   onFftSizeChange,
-  harmonicFold,
-  onHarmonicFoldChange,
-  hiResPeaks,
-  onHiResPeaksChange,
   onLinearChange,
 }: {
   /** The peak readout renders (via portal) into this element instead of inline below the tube —
@@ -432,32 +316,6 @@ export function SpectrumScope({
    *  (resolution for temporal smearing, not CPU — CPU cost is negligible at every size). */
   fftSize?: number;
   onFftSizeChange?: (v: number) => void;
-  /** Whether the backend's peak-finder (`cageq-monitor::find_peaks`) folds a harmonic series into
-   *  its root — App.tsx-owned (not this component's own tune-panel params) for the same reason
-   *  `fftSize` is: detection itself is now backend-side and global to the one running monitor, not
-   *  per-viewer, so two open spectrum views must show the same checkbox state rather than each
-   *  independently believing whichever they last set. The checkbox rendered here just reads/writes
-   *  App.tsx's state via these two props, which also pushes the live `set_spectrum_harmonic_fold`
-   *  command — same live-no-restart shape as `fftSize` now has.
-   *
-   *  Off by default: decluttering a harmonic series down to its fundamental is the right default
-   *  for real program material (a mains hum's ladder, an instrument's own overtones), but it
-   *  actively hides the thing a harmonic-rich test signal (`testtone`'s
-   *  --square/--triangle/--sawtooth/--pulse, or the in-app generator) exists to show off —
-   *  testtone.rs's own header doc says a clean --square readout "should show *only* clean odd
-   *  harmonics", and folding does the opposite. `trackPeaks`'s own per-peak identity/hold already
-   *  covers frame-to-frame *stability*, so folding's remaining job is pure decluttering, which
-   *  isn't the right default now that reading individual harmonics is a real, common use of this
-   *  view. */
-  harmonicFold?: boolean;
-  onHarmonicFoldChange?: (v: boolean) => void;
-  /** Whether the backend's peak-finder uses its tighter fine-resolution gates (peaks as close as
-   *  ¼ octave, up to 60 dB below the loudest — vs. 1 octave / 30 dB) — App.tsx-owned for the same
-   *  reason as `fftSize`/`harmonicFold`, and pushes the live `set_spectrum_hires_peaks` command.
-   *  A separate choice from the window size: it used to switch on implicitly for any window
-   *  longer than the default, which no longer makes sense now that the window is stepless. */
-  hiResPeaks?: boolean;
-  onHiResPeaksChange?: (v: boolean) => void;
   /** Its frequency axis turned linear or back to log: the tone's probe line (ToneProbe) follows. */
   onLinearChange?: (linear: boolean) => void;
 }) {
@@ -475,12 +333,13 @@ export function SpectrumScope({
   const markRef = useRef<HTMLCanvasElement>(null);
   // Text for up to PEAK_COUNT readout chips, written imperatively (see the trail effect) — driving
   // this off React state from a 60 fps stream once re-rendered the entire App tree per arrival.
-  // Split into two fixed-width fields (frequency, level) per chip, each written independently —
-  // see `.ss-peak-hz`/`.ss-peak-db` in App.css for why: a single free-width text node reflows (and
+  // Split into fixed-width fields (frequency, note, level) per chip, each written independently —
+  // see `.ss-peak-hz`/`-note`/`-db` in App.css for why: a single free-width text node reflows (and
   // visibly shifts every OTHER chip alongside it) whenever a peak's digit count changes, e.g.
   // "60 Hz" growing to "8.2 kHz" as a note bends upward.
   const peakSlotRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const peakHzRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const peakNoteRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const peakDbRefs = useRef<(HTMLSpanElement | null)[]>([]);
   // The latest received spectrum event — the trail effect below draws it straight, no temporal
   // interpolation toward a previous one (see the component doc comment for why: this used to blend
@@ -649,14 +508,12 @@ export function SpectrumScope({
     // upload each time, a real contributor to the GPU-memory growth diagnosed earlier this session).
     let gradKey = "";
     let grad: CanvasGradient | null = null;
-    // The peaks picked from the candidates that have lasted (`persist`, see peakPersist.ts), and the
-    // spectrum and correction they came from — see where they're picked.
+    // What the marks and the readout show: the harmonic series among the peaks that have lasted
+    // (peakPersist.ts, harmonicSeries.ts, peakReadout.ts), and the spectrum it came from.
     const persist = new PeakPersistence();
-    let lasting: Peak[] = [];
-    let lastingFrom: SpectrumData | null = null;
-    let picked: { hz: number; db: number }[] = [];
+    const roles = new RoleMemory();
+    let picked: PeakEntry[] = [];
     let pickedFrom: SpectrumData | null = null;
-    let pickedWith: Float64Array | null = null;
     // The peak readout's DOM writes, throttled independently of the (unthrottled) crosses below —
     // the underlying data is already smoothed at the source (cageq-monitor's SPEC_TAU_SECS), but
     // text updating 60x/s reads as vibrating rather than as a number, in a way a moving cross
@@ -670,11 +527,24 @@ export function SpectrumScope({
     let lastReadout = 0;
     let hadPeak = false;
     const READOUT_INTERVAL_MS = 60;
-    // Tracked-peak identity across ticks — see `trackPeaks`. Lives here (not a ref) for the same
-    // reason `hadPeak` does: it belongs to this render loop's closure and should reset whenever the
-    // effect itself re-runs (a device/param change is a clean slate, not something a tracked peak
-    // should survive across).
+    // Tracked-peak identity across ticks — see `trackPeaks` (peakReadout.ts). Lives here (not a ref)
+    // for the same reason `hadPeak` does: it belongs to this render loop's closure and should reset
+    // whenever the effect itself re-runs.
     let tracked: TrackedPeak[] = [];
+    const writeSlot = (j: number, e: PeakEntry | undefined) => {
+      const [slot, hz, note, db] = [peakSlotRefs, peakHzRefs, peakNoteRefs, peakDbRefs].map((r) => r.current[j]);
+      if (!slot || !hz || !note || !db) return;
+      // One decimal less where the brackets or a third digit would make it too long for its field.
+      const missingHz = (f: number) => (f < 1000 ? fmtReadoutHz(f) : `${(f / 1000).toFixed(f < 10000 ? 1 : 0)} kHz`);
+      hz.textContent = !e ? PEAK_PLACEHOLDER_HZ : e.role === "missing" ? `(${missingHz(e.hz)})` : fmtReadoutHz(e.hz);
+      note.textContent = !e ? "" : e.role === "harmonic" ? `×${e.n}` : noteName(e.hz);
+      db.textContent = !e ? PEAK_PLACEHOLDER_DB : e.db === null ? "" : `${e.db.toFixed(e.db > -99.95 ? 1 : 0)} dB`;
+      // Same Fc→hue mapping ToneGrid's Fc readout uses, at the same full strength — a peak's
+      // frequency reads as the same colour here as a band tuned to it would there.
+      slot.style.color = e ? fcHue(e.hz) : "";
+      slot.classList.toggle("ss-peak-empty", !e);
+      slot.classList.toggle("ss-peak-harmonic", e?.role === "harmonic");
+    };
     // Whether the cursor label was showing last frame — same one-shot-hide idea as `hadPeak`, so
     // leaving the tube doesn't need a per-frame DOM write to keep confirming it's still hidden.
     let cursorShown = false;
@@ -683,7 +553,7 @@ export function SpectrumScope({
     let xScratch = new Float64Array(0);
     let yScratch = new Float64Array(0);
     // Every bin's (possibly corrected) value, one-to-one with xScratch/yScratch — the curve
-    // actually drawn. Peak detection itself no longer reads this (see `SpectrumUpdate.peaks`'s own
+    // actually drawn. Peak detection itself no longer reads this (see `SpectrumUpdate.peak_candidates`'s own
     // doc) — it's backend-side, on the raw linear spectrum, precisely because this array's
     // Gaussian-density smoothing dilutes and reshapes a high-frequency tone too much to locate one
     // accurately.
@@ -874,43 +744,45 @@ export function SpectrumScope({
         const lnF0 = Math.log(s.f_min);
         const lnSpan = Math.log(s.f_max) - lnF0;
         const hzToFrac = (hz: number) => (p.linear ? (hz - s.f_min) / (s.f_max - s.f_min) : (Math.log(hz) - lnF0) / lnSpan);
-        // Picked here, not taken from the backend's own `peaks`: only from the candidates that have
-        // lasted a few updates (`persist`, see peakPersist.ts), so a blip the fading trace barely
-        // shows gets no cross. And on corrected levels while undistort is on: the backend has no
-        // notion of it and picks on the raw, post-EQ spectrum, while the drawn curve subtracts
-        // `corr` (the EQ's own response) to show the pre-EQ signal. Correcting only the backend's
-        // picks used to be enough on the assumption that an EQ is smooth next to real peaks, but a
-        // pulse train's neighbouring harmonics are a fraction of a dB apart, so any EQ slope across
-        // them decided which one won, and the cross landed off the top the corrected curve shows.
-        // Redone only when the spectrum or the correction changes, not every frame.
-        if (s !== pickedFrom || corr !== pickedWith) {
-          if (s !== lastingFrom) {
-            lasting = persist.update(s.peak_candidates ?? []);
-            lastingFrom = s;
-          }
-          const cands = lasting.map((pk) => {
-            if (!corr) return { hz: pk.hz, db: pk.db };
-            const fi = Math.max(0, Math.min(n - 1, hzToFrac(pk.hz) * (n - 1)));
+        // Once per spectrum update. Only from the candidates that have lasted a few updates
+        // (`persist`, see peakPersist.ts), so a blip the fading trace barely shows gets no cross. And
+        // on corrected levels while undistort is on: the backend has no notion of it and finds its
+        // peaks on the raw, post-EQ spectrum, while the drawn curve subtracts `corr` (the EQ's own
+        // response) to show the pre-EQ signal, where other peaks come out on top.
+        if (s !== pickedFrom) {
+          const corrAt = (hz: number) => {
+            if (!corr) return 0;
+            const fi = Math.max(0, Math.min(n - 1, hzToFrac(hz) * (n - 1)));
             const i0 = Math.floor(fi);
             const i1 = Math.min(n - 1, i0 + 1);
             const t = fi - i0;
-            return { hz: pk.hz, db: pk.db - (corr[i0] * (1 - t) + corr[i1] * t) };
-          });
-          picked = pickPeaks(cands, s.peak_separation_octaves);
+            return corr[i0] * (1 - t) + corr[i1] * t;
+          };
+          const cands = persist.update(s.peak_candidates ?? []).map((pk) => ({ hz: pk.hz, db: pk.db - corrAt(pk.hz) }));
+          cands.sort((a, b) => b.db - a.db);
+          // Only what the curve shows as a peak gets a mark. Always judged on the log axis's curve,
+          // so switching the axis doesn't change the readout.
+          const last = s.db_raw.length - 1;
+          const curve = corr ? s.db_raw.map((v, i) => v - corrAt(Math.exp(lnF0 + (lnSpan * i) / last))) : s.db_raw;
+          picked = roles.update(pickEntries(findSeries(markOnCurve(cands, curve, s.f_min, s.f_max), s.resolution_hz)));
           pickedFrom = s;
-          pickedWith = corr;
         }
         const peaks = picked;
-        if (peaks.length) {
-          markCtx.strokeStyle = PEAK_MARK_COLOR;
-          markCtx.lineWidth = Math.max(1, H / REF_SIZE) * 1.5;
-          const r = Math.max(3, H * 0.018); // cross arm length
+        markCtx.lineWidth = Math.max(1, H / REF_SIZE) * 1.5;
+        const arm = Math.max(3, H * 0.018); // cross arm length
+        for (const pk of peaks) {
+          const x = hzToFrac(pk.hz) * W;
+          markCtx.strokeStyle = pk.role === "harmonic" ? HARMONIC_MARK_COLOR : PEAK_MARK_COLOR;
           markCtx.beginPath();
-          for (const pk of peaks) {
+          if (pk.role === "missing") {
+            // Nothing on the curve to mark: a tick on the frequency axis.
+            markCtx.moveTo(x, H);
+            markCtx.lineTo(x, H - 3 * arm);
+          } else {
             // On the drawn curve, not at the peak's own level: the readout gives that (a tone's true
             // level), but the curve reads a low tone lower (with Tilt "RTA", ~10 dB at 20 Hz; see
             // `db_raw`'s doc in cageq-monitor), so at the peak's level a cross floated over nothing.
-            const x = hzToFrac(pk.hz) * W;
+            const r = pk.role === "harmonic" ? arm * HARMONIC_MARK_SCALE : arm;
             const ci = Math.max(0, Math.min(count, x / dx));
             const c0 = Math.min(count - 1, Math.floor(ci));
             const y = Math.max(plotTop, Math.min(plotBot, easeY[c0] + (easeY[c0 + 1] - easeY[c0]) * (ci - c0)));
@@ -930,28 +802,9 @@ export function SpectrumScope({
         // tube's own frequency axis.
         if (now - lastReadout > READOUT_INTERVAL_MS) {
           lastReadout = now;
-          hadPeak = peaks.length > 0;
-          tracked = trackPeaks(tracked, peaks, now, PEAK_TRACK_MATCH_OCTAVES);
-          for (let j = 0; j < PEAK_COUNT; j++) {
-            const slot = peakSlotRefs.current[j];
-            const hzSpan = peakHzRefs.current[j];
-            const dbSpan = peakDbRefs.current[j];
-            if (!slot || !hzSpan || !dbSpan) continue;
-            if (j < tracked.length) {
-              const t = tracked[j];
-              hzSpan.textContent = fmtReadoutHz(t.hz);
-              dbSpan.textContent = `${t.db.toFixed(1)} dB`;
-              // Same Fc→hue mapping ToneGrid's Fc readout uses, at the same full strength — a
-              // peak's frequency reads as the same colour here as a band tuned to it would there.
-              slot.style.color = fcHue(t.hz);
-              slot.classList.remove("ss-peak-empty");
-            } else {
-              hzSpan.textContent = PEAK_PLACEHOLDER_HZ;
-              dbSpan.textContent = PEAK_PLACEHOLDER_DB;
-              slot.style.color = "";
-              slot.classList.add("ss-peak-empty");
-            }
-          }
+          tracked = trackPeaks(tracked, peaks, now);
+          hadPeak = tracked.length > 0; // what's on display, held peaks included
+          for (let j = 0; j < PEAK_COUNT; j++) writeSlot(j, tracked[j]);
         }
       } else if (hadPeak) {
         // Signal just dropped — reset to the placeholder once rather than leaving the last reading
@@ -963,17 +816,8 @@ export function SpectrumScope({
         hadPeak = false;
         tracked = [];
         persist.reset();
-        for (let j = 0; j < PEAK_COUNT; j++) {
-          const slot = peakSlotRefs.current[j];
-          const hzSpan = peakHzRefs.current[j];
-          const dbSpan = peakDbRefs.current[j];
-          if (hzSpan) hzSpan.textContent = PEAK_PLACEHOLDER_HZ;
-          if (dbSpan) dbSpan.textContent = PEAK_PLACEHOLDER_DB;
-          if (slot) {
-            slot.style.color = "";
-            slot.classList.add("ss-peak-empty");
-          }
-        }
+        roles.reset();
+        for (let j = 0; j < PEAK_COUNT; j++) writeSlot(j, undefined);
       }
 
       // Hover cursor: independent of signal state (drawn on top of whatever the block above left on
@@ -1273,23 +1117,6 @@ export function SpectrumScope({
               <span className="vs-tune-label">{t("scope.linear")}</span>
               <input name="spectrum-linear" type="checkbox" checked={params.linear} onChange={(e) => set("linear", e.currentTarget.checked)} />
             </label>
-            {onHarmonicFoldChange && (
-              <label className="vs-tune-row vs-tune-check" title={t("scope.harmonicFoldHint")}>
-                <span className="vs-tune-label">{t("scope.harmonicFold")}</span>
-                <input
-                  name="harmonic-fold"
-                  type="checkbox"
-                  checked={!!harmonicFold}
-                  onChange={(e) => onHarmonicFoldChange(e.currentTarget.checked)}
-                />
-              </label>
-            )}
-            {onHiResPeaksChange && (
-              <label className="vs-tune-row vs-tune-check" title={t("scope.hiResPeaksHint")}>
-                <span className="vs-tune-label">{t("scope.hiResPeaks")}</span>
-                <input name="hi-res-peaks" type="checkbox" checked={!!hiResPeaks} onChange={(e) => onHiResPeaksChange(e.currentTarget.checked)} />
-              </label>
-            )}
             {onFftSizeChange && <FftSizeRow fftSize={fftSize} sampleRate={sampleRate} onChange={onFftSizeChange} />}
             <FrameCapRow />
           </div>
@@ -1297,14 +1124,14 @@ export function SpectrumScope({
       </div>
     </div>
     {/* Numeric peak readout — up to PEAK_COUNT chips, one per cross marked on the tube, presented
-        left-to-right by frequency (see `SpectrumUpdate.peaks`/`cageq-monitor::find_peaks`). The
-        trail's own long afterglow (`tail`,
+        left-to-right by frequency: the fundamentals with their notes, then harmonics (×n) where
+        there's room (peakReadout.ts). The trail's own long afterglow (`tail`,
         phosphor.ts) already shows *where* the spectrum has recently been, but reading an exact
         level or frequency off a glowing curve isn't realistic — this is the same information as a
         number. A fixed PEAK_COUNT of slots is rendered upfront, ALWAYS all PEAK_COUNT of them (see
         App.css — no more collapsing an empty slot to `display:none`), so the row's own width and
         each chip's own position never depend on how many peaks are currently found; and each chip
-        is two independently-sized fixed-width fields (frequency, level — App.css again) rather than
+        is three independently-sized fixed-width fields (frequency, note, level — App.css again) rather than
         one free-width text node, so a peak sliding from "60 Hz" to "8.2 kHz" can't shift every chip
         after it sideways either. An empty slot shows PEAK_PLACEHOLDER_HZ/DB ("--- Hz"/"--- dB")
         rather than going fully blank, for the same reason: a chip popping between text and nothing
@@ -1325,7 +1152,7 @@ export function SpectrumScope({
         own doc for the (host-less) inline fallback this never actually takes in practice, since
         App.tsx always supplies `legendHost`. */}
     {legendPortal(
-      <div className="ss-readout" title={t("scope.peak")}>
+      <div className="ss-readout" title={t("scope.peakReadout")}>
         {Array.from({ length: PEAK_COUNT }, (_, j) => (
           <span
             key={j}
@@ -1339,6 +1166,12 @@ export function SpectrumScope({
                 peakHzRefs.current[j] = el;
               }}
               className="ss-peak-hz"
+            />
+            <span
+              ref={(el) => {
+                peakNoteRefs.current[j] = el;
+              }}
+              className="ss-peak-note"
             />
             <span
               ref={(el) => {

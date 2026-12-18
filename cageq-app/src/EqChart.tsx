@@ -92,9 +92,9 @@ export const PHASE_COLOR = "#f59e0b";
  *  already-corrected output. `peak_db` is one-to-one with `db`, but reports the true
  *  linear-FFT level (max within the bin's span) instead of `db`'s Gaussian-weighted density
  *  average — the shape to draw vs. the number to read off a peak or the cursor, see
- *  SpectrumScope.tsx's `pScratch` for why the two disagree on purpose. `peaks` is separate again:
+ *  SpectrumScope.tsx's `pScratch` for why the two disagree on purpose. `peak_candidates` is separate again:
  *  already-resolved (Hz, dB) spectral peaks found backend-side on the raw linear spectrum
- *  (`cageq-monitor::find_peaks`) — SpectrumScope's own readout/markers, not drawn here. `db_lin`/
+ *  (`cageq-monitor::peak_candidates`) — SpectrumScope's own readout/markers, not drawn here. `db_lin`/
  *  `peak_db_lin` are `db`/`peak_db`'s exact counterparts on a linear (constant-Hz) frequency axis
  *  instead of log — SpectrumScope's own optional linear-axis mode; this chart never reads them,
  *  always drawing log (the right axis for an EQ curve). `db_raw`/`db_lin_raw` are `db`/`db_lin`
@@ -117,11 +117,10 @@ export type SpectrumData = {
   signal: boolean;
   f_min: number;
   f_max: number;
-  peaks: { hz: number; db: number }[];
-  /** What `peaks` was picked from, loudest first, and the spacing it was picked with — for a
-   *  view that repeats the pick on EQ-corrected levels (SpectrumScope's `pickPeaks`). */
+  /** The spectral peaks, loudest first, harmonics and window sidelobes included. */
   peak_candidates: { hz: number; db: number }[];
-  peak_separation_octaves: number;
+  /** The analysis window's resolution, Hz (sample rate / window length). */
+  resolution_hz: number;
   /** When the analysis window's last sample is due at the device: 100 ns units of the performance
    *  counter, 0 when unknown — see cageq-monitor's `SpectrumUpdate::t_end` and `spectrumAt`. */
   t_end: number;

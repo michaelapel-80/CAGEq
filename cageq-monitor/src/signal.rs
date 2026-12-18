@@ -591,7 +591,7 @@ mod tests {
     /// Runs the real per-sample playback loop (`wavetable_step`/`wavetable_sample`, exactly what
     /// `render_generator`/`testtone.rs` do) and estimates the resulting frequency from rising
     /// zero-crossings — simple and sufficient for a sanity bound, no need for the FFT machinery
-    /// `cageq-monitor`'s own `find_peaks` regression test already covers that with.
+    /// `cageq-monitor`'s own `peak_candidates` regression test already covers that with.
     #[test]
     fn an_awkward_high_frequency_tone_plays_at_the_requested_frequency() {
         let rate = 48_000u32;

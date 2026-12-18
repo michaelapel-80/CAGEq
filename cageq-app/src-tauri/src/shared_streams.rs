@@ -148,10 +148,9 @@ impl SharedStreams {
 
     /// Write a spectrum update into every spectrum ring. Capture thread.
     pub fn write_spectrum(&self, u: &cageq_monitor::SpectrumUpdate) {
-        let head = [f32::from(u8::from(u.signal)), u.f_min, u.f_max, u.peak_separation_octaves];
-        let pairs = |p: &[cageq_monitor::SpectrumPeak]| p.iter().flat_map(|x| [x.hz, x.db]).collect::<Vec<f32>>();
-        let (peaks, candidates) = (pairs(&u.peaks), pairs(&u.peak_candidates));
-        let arrays: [&[f32]; 11] = [
+        let head = [f32::from(u8::from(u.signal)), u.f_min, u.f_max, u.resolution_hz];
+        let peaks: Vec<f32> = u.peak_candidates.iter().flat_map(|x| [x.hz, x.db]).collect();
+        let arrays: [&[f32]; 10] = [
             &head,
             &u.db,
             &u.peak_db,
@@ -162,7 +161,6 @@ impl SharedStreams {
             &u.peak_hz_lin,
             &u.db_lin_raw,
             &peaks,
-            &candidates,
         ];
         self.each(Stream::Spectrum, |ring| unsafe {
             ring.write_with(|slot, bytes| record_slot(slot, bytes, u.t_end, &arrays))

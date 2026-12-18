@@ -123,17 +123,9 @@ fn announce_owner(app: &tauri::AppHandle, owner: Option<SignalOwner>) {
 #[derive(Default)]
 struct ScopeViewers(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-/// Live toggle for the spectrum analyzer's harmonic folding (the "Fold" checkbox
-/// in `SpectrumScope`). Shared into the monitor exactly like `ScopeViewers`, so it survives
-/// monitor restarts (device changes) and — the whole point of an atomic here rather than
-/// a `start_monitor` parameter — flips without restarting anything, set by
-/// `set_spectrum_harmonic_fold`.
-#[derive(Default)]
-struct HarmonicFoldState(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
 /// Live setting for the spectrum analyzer's window-size slider — stepless between
 /// `cageq_monitor`'s `BASE_FFT_SIZE` and `MAX_FFT_SIZE` (8192..=32768, in 256-sample steps).
-/// Shared into the monitor exactly like `HarmonicFoldState` — survives monitor restarts (device
+/// Shared into the monitor exactly like `ScopeViewers` — survives monitor restarts (device
 /// changes) and, the whole point of an atomic here rather than a `start_monitor` parameter,
 /// changes without restarting anything, set by `set_spectrum_fft_size`. Defaults to 8192
 /// (`BASE_FFT_SIZE`, private to `cageq_monitor` so hardcoded here the same way a couple of its own
@@ -141,12 +133,6 @@ struct HarmonicFoldState(std::sync::Arc<std::sync::atomic::AtomicBool>);
 /// constant's value ever changes, or against an out-of-range value from the frontend).
 struct SpecFftSizeState(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
-/// Live toggle for the spectrum analyzer's "Hi-res peaks" peak-detection gates (tighter minimum
-/// peak separation and a looser audibility range, for material where close partials are actually
-/// resolved). A separate switch from the window size — it used to be implied by picking a
-/// larger window tier. Same shape as `HarmonicFoldState`, set by `set_spectrum_hires_peaks`.
-#[derive(Default)]
-struct HiResPeaksState(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Default for SpecFftSizeState {
     fn default() -> Self {
         Self(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(8192)))
@@ -154,7 +140,7 @@ impl Default for SpecFftSizeState {
 }
 
 /// One-shot "restart the Integrated LUFS / Loudness Range / Peak Max measurement" request for
-/// the meter. Shared into the monitor exactly like `HarmonicFoldState` — survives monitor
+/// the meter. Shared into the monitor exactly like `SpecFftSizeState` — survives monitor
 /// restarts (device changes) and needs no `start_monitor` parameter of its own — but unlike that
 /// one, this is edge- not level-triggered: `reset_lufs_meter` sets it, the capture thread clears
 /// it back to `false` the instant it's acted on (see `cageq_monitor::run_session`'s own doc).
@@ -942,12 +928,11 @@ fn restore_foreign_config(state: State<Backend>) -> Result<bool, String> {
 /// spectrum/scope streams) to every channel registered via `subscribe_*` — see [`StreamSubs`] for
 /// why channels, not events. Replaces any monitor already running (e.g. after a device change).
 ///
-/// `fft_size` is *not* a parameter here — like harmonic folding, it rides `SpecFftSizeState`,
+/// `fft_size` is *not* a parameter here — it rides `SpecFftSizeState`,
 /// live-adjustable via `set_spectrum_fft_size` without restarting the monitor (`Spectrum` inside
 /// `cageq_monitor` reconfigures itself in place; see its `reconfigure`'s own doc for why a window
-/// size change never needs to touch the FFT plan or reopen the WASAPI session). Harmonic folding
-/// and Hi-res peaks are the same shape — they ride `HarmonicFoldState`/`HiResPeaksState`,
-/// live-toggleable via `set_spectrum_harmonic_fold`/`set_spectrum_hires_peaks`. The meter's Integrated/Loudness Range/Peak Max reset rides
+/// size change never needs to touch the FFT plan or reopen the WASAPI session). The
+/// meter's Integrated/Loudness Range/Peak Max reset rides
 /// `LufsResetState` the same way, via `reset_lufs_meter`.
 #[tauri::command]
 // A Tauri command's parameters are its IPC arguments and the managed state it reads, each
@@ -958,8 +943,6 @@ fn start_monitor(
     session: String,
     state: State<MonitorState>,
     scope_viewers: State<ScopeViewers>,
-    harmonic_fold: State<HarmonicFoldState>,
-    hires_peaks: State<HiResPeaksState>,
     spec_fft_size: State<SpecFftSizeState>,
     lufs_reset: State<LufsResetState>,
     subs: State<StreamSubs>,
@@ -979,8 +962,6 @@ fn start_monitor(
         device,
         scope_viewers.0.clone(),
         spec_fft_size.0.clone(),
-        harmonic_fold.0.clone(),
-        hires_peaks.0.clone(),
         lufs_reset.0.clone(),
         move |update| {
             #[cfg(windows)]
@@ -1012,20 +993,6 @@ fn start_monitor(
     )?;
     *guard = Some((session, monitor));
     Ok(())
-}
-
-/// Live-toggle the spectrum analyzer's harmonic folding — see `HarmonicFoldState`'s own doc for
-/// why this is a standalone command rather than a `start_monitor` parameter.
-#[tauri::command]
-fn set_spectrum_harmonic_fold(fold: bool, state: State<HarmonicFoldState>) {
-    state.0.store(fold, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Live-toggle the spectrum analyzer's Hi-res peak-detection gates — see `HiResPeaksState`'s own
-/// doc.
-#[tauri::command]
-fn set_spectrum_hires_peaks(hires: bool, state: State<HiResPeaksState>) {
-    state.0.store(hires, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Restart the meter's Integrated LUFS / Loudness Range / Peak Max measurement — see
@@ -2040,8 +2007,6 @@ pub fn run() {
             app.manage(MonitorState::default());
             app.manage(TestSignalState::default());
             app.manage(ScopeViewers::default());
-            app.manage(HarmonicFoldState::default());
-            app.manage(HiResPeaksState::default());
             app.manage(SpecFftSizeState::default());
             app.manage(LufsResetState::default());
             app.manage(StreamSubs::default());
@@ -2069,8 +2034,6 @@ pub fn run() {
             start_monitor,
             stop_monitor,
             set_scope_viewer,
-            set_spectrum_harmonic_fold,
-            set_spectrum_hires_peaks,
             set_spectrum_fft_size,
             reset_lufs_meter,
             subscribe_meter,

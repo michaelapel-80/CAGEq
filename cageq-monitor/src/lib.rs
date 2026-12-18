@@ -85,7 +85,7 @@ pub struct SpectrumUpdate {
     /// broadband material, which is exactly why it's a second field and not a `db` replacement.
     pub peak_db: Vec<f32>,
     /// One-to-one with `peak_db`: the frequency (Hz) of the linear FFT bin `peak_db` took its
-    /// level from, refined to sub-bin precision the same way `find_peaks` refines its peaks
+    /// level from, refined to sub-bin precision the same way `peak_candidates` refines its peaks
     /// (`interpolate_peak`). The display bins are far coarser than the FFT at high frequency
     /// (240 log bins span ~550 Hz each near 19 kHz), so this is what lets the hover cursor snap to
     /// a quiet line the peak finder never reports and still read its frequency to a few tenths of
@@ -115,7 +115,7 @@ pub struct SpectrumUpdate {
     /// progressively lower in this curve — measured ≈ -4 dB at 100 Hz, ≈ -10 dB at 20 Hz — where
     /// it used to read true but pink noise read up to +9 dB high (a constant-*bandwidth* sum on
     /// what was meant to be a constant-*percentage* display). A low tone's true level is what
-    /// `peak_db` (and `peaks`) are for. Computed unconditionally (cheap — reuses the same `gaussian_power` call
+    /// `peak_db` (and `peak_candidates`) are for. Computed unconditionally (cheap — reuses the same `gaussian_power` call
     /// already made for `db`, just an extra multiply-and-log step) so SpectrumScope's Tilt toggle
     /// needs no backend coordination, the same "always compute both, let each view pick" pattern
     /// `db_lin` below already established.
@@ -151,26 +151,22 @@ pub struct SpectrumUpdate {
     pub f_min: f32,
     /// Centre frequency of the last bin (Hz).
     pub f_max: f32,
-    /// Detected spectral peaks, ascending by frequency, already sub-bin-refined — found directly
-    /// on the raw linear power spectrum (uniform, frequency-independent resolution), not on `db`'s
-    /// log-binned curve. See `find_peaks`'s own doc for why: `db`'s Gaussian-density smoothing
-    /// widens with frequency, which dilutes and reshapes a high-frequency tone enough that
-    /// sub-bin interpolation on it produced wildly wrong frequencies at the top of the spectrum —
-    /// the bug this field exists to fix by not doing peak-finding on that curve at all.
-    pub peaks: Vec<SpectrumPeak>,
-    /// Everything `peaks` was picked from, loudest first (up to `PEAK_CANDIDATES`): each
-    /// prominent, audible, harmonic-folded local maximum, refined like `peaks` — before the final
-    /// pick of `PEAK_COUNT` spaced at least `peak_separation_octaves` apart. For a view that
-    /// shows the spectrum with the EQ taken back out (SpectrumScope's undistort): the pick is
-    /// made on the post-EQ levels here, and wherever the EQ tilts across near-equal partials (a
-    /// pulse train's harmonics are a fraction of a dB apart) it would mark one the corrected
-    /// curve doesn't show on top. Such a view repeats the pick on corrected levels instead.
+    /// The spectral peaks, loudest first (up to `PEAK_CANDIDATES`): every prominent local maximum
+    /// within `PEAK_MAX_RANGE_DB` of the loudest, harmonics and the window's own sidelobes
+    /// included. Found on the raw linear power spectrum (uniform, frequency-independent
+    /// resolution), not on `db`'s log-binned curve: its Gaussian-density smoothing widens with
+    /// frequency, which dilutes and reshapes a high tone enough that sub-bin interpolation on it
+    /// produced wildly wrong frequencies at the top of the spectrum. Which of them are worth
+    /// showing is the view's business (SpectrumScope: peakPersist.ts, harmonicSeries.ts), as it
+    /// may show the spectrum with the EQ taken back out, where other peaks come out on top.
     pub peak_candidates: Vec<SpectrumPeak>,
-    /// The minimum spacing `peaks` was picked with — see `peak_candidates`.
-    pub peak_separation_octaves: f32,
+    /// The analysis window's resolution: sample rate / window length, Hz, without zero padding.
+    /// What decides how far apart two peaks must be to be two, and how far a tone's sidelobes
+    /// reach.
+    pub resolution_hz: f32,
 }
 
-/// One detected spectral peak — see [`SpectrumUpdate::peaks`].
+/// One detected spectral peak — see [`SpectrumUpdate::peak_candidates`].
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct SpectrumPeak {
     pub hz: f32,
@@ -532,7 +528,7 @@ mod windows_impl {
     /// doc) instead of being clamped to a number that looks like a limit but isn't one.
     const SPEC_FLOOR: f32 = -210.0;
 
-    // --- peak-finding (`find_peaks`) ------------------------------------------------------
+    // --- peak-finding (`peak_candidates`) ------------------------------------------------------
     // Ported from `SpectrumScope.tsx`'s former client-side `findPeaks`/`interpolatePeak` (values
     // unchanged) — moved here because that function ran on `db`'s log-binned, Gaussian-*density*
     // smoothed curve, whose smoothing sigma widens with frequency (see `gaussian_power`'s own
@@ -544,42 +540,21 @@ mod windows_impl {
     // collapsed into log bins), sidesteps the problem at its source rather than compensating for
     // it after the data is already lossy.
 
-    /// Up to this many peaks reported per snapshot.
-    const PEAK_COUNT: usize = 5;
-    /// Up to this many `SpectrumUpdate::peak_candidates`, loudest first. Enough that a view
-    /// re-picking on EQ-corrected levels sees every plausible winner (a 100 Hz pulse train's
-    /// fifth pick, at 3.5 kHz, ranks ~26th), small enough not to matter next to the bins.
+    /// Up to this many `SpectrumUpdate::peak_candidates`, loudest first: enough for several tones
+    /// with all their harmonics, small enough not to matter next to the bins.
     const PEAK_CANDIDATES: usize = 128;
     /// A candidate's dB must exceed both its flanking valleys by at least this much to count as a
     /// real, standalone peak rather than a shoulder riding on a bigger one.
     const PEAK_MIN_PROMINENCE_DB: f32 = 6.0;
-    /// How far apart (in octaves) two reported peaks must be — otherwise one broad resonance's
-    /// own ripples could fill every remaining slot. In octaves rather than a flat Hz/percent gap
-    /// so it means the same thing at 100 Hz and 10 kHz.
-    const PEAK_MIN_SEPARATION_OCTAVES: f32 = 1.0;
-    /// Tighter minimum spacing when the "Hi-res peaks" toggle is on (`Spectrum::hires_peaks`),
-    /// for material where genuinely close content is actually resolved and the default 1-octave
-    /// gate would needlessly hide it. Live-tuned against the real readout, not derived.
-    const PEAK_MIN_SEPARATION_OCTAVES_HIGH_RES: f32 = 0.25;
-    /// A candidate more than this many dB below the loudest thing in the frame is inaudible
-    /// against it and gated out — real content the ear can't use in context, not a false peak
-    /// worth relaxing the gate for.
-    const PEAK_MAX_RANGE_DB: f32 = 30.0;
-    /// Looser range when "Hi-res peaks" is on: with fine resolution a quiet partial sitting well
-    /// below the loudest peak is more often real, resolved content than noise-floor ripple, so the
-    /// default 30 dB audibility gate would hide it. Live-tuned, not derived, like
-    /// `PEAK_MAX_RANGE_DB` itself originally was.
-    const PEAK_MAX_RANGE_DB_HIGH_RES: f32 = 60.0;
-    /// How far (in cents — 1200ths of an octave) a candidate may drift from an exact integer
-    /// multiple of a lower peak and still fold into its harmonic series, rather than being an
-    /// unrelated peak that happens to land nearby.
-    const HARMONIC_TOLERANCE_CENTS: f32 = 45.0;
-    /// Backstop cap on which partial number a candidate may fold as, derived from the display's
-    /// own [SPEC_F_MIN]/[SPEC_F_MAX] range (`20_000 / 20 = 1000`) rather than an instrument-timbre
-    /// guess: no real candidate's `n` can ever exceed that ratio for the lowest possible root
-    /// anyway, so this only guards against the range ever changing — `HARMONIC_TOLERANCE_CENTS`
-    /// and the prominence/audibility gates above already do the real filtering.
-    const HARMONIC_MAX_N: u32 = 1000;
+    /// A candidate more than this many dB below the loudest thing in the frame isn't reported.
+    /// Wide, as harmonics are often 30 dB and more under their fundamental, and they're what tells
+    /// it apart.
+    const PEAK_MAX_RANGE_DB: f32 = 60.0;
+    /// The most a peak's refined level may exceed its highest bin's, dB: what a tone midway between
+    /// two bins loses there (Hann scalloping, 1.42 dB with no zero padding). The parabola through
+    /// the bins overshoots without limit where one neighbour is a null of the window, which read
+    /// the sidelobes beside a tone on a round frequency up to 14 dB too loud.
+    const PEAK_MAX_REFINE_DB: f32 = 1.5;
     /// Absolute "nothing real happening" gate: a frame whose loudest bin doesn't even reach this
     /// mirrors the frontend's own visible-plot floor (`SPEC_TOP_DB - SPEC_DYN` in
     /// `SpectrumScope.tsx`/`EqChart.tsx`, both `0 - 90`) — kept in sync by hand, the same
@@ -694,13 +669,9 @@ mod windows_impl {
         /// `fft_size` selects the spectrum analyzer's window size — any value in
         /// `BASE_FFT_SIZE..=MAX_FFT_SIZE`, snapped to `FFT_SIZE_STEP` (see [`snap_fft_size`] and
         /// those constants' own docs for the tradeoff), read live off the shared atomic every read
-        /// (see `Spectrum::reconfigure`) — changing it does *not* restart the monitor, same as
-        /// `harmonic_fold` below, which toggles `find_peaks`' harmonic folding live the same way,
-        /// and `hires_peaks`, which switches `find_peaks` to its tighter fine-resolution gates
-        /// (`PEAK_MIN_SEPARATION_OCTAVES_HIGH_RES`/`PEAK_MAX_RANGE_DB_HIGH_RES`) — a separate
-        /// choice from the window size, no longer implied by it. All three are shared with the
-        /// Tauri layer (`HarmonicFoldState`/`SpecFftSizeState`/`HiResPeaksState`) so they survive a
-        /// monitor restart (e.g. a device change) too.
+        /// (see `Spectrum::reconfigure`) — changing it does *not* restart the monitor. Shared
+        /// with the Tauri layer (`SpecFftSizeState`) so it survives a monitor restart (e.g. a device
+        /// change) too.
         ///
         /// `reset_lufs` is the same shape again: set it once (from the Tauri layer's
         /// `LufsResetState`) to restart the Integrated/Loudness Range/Peak Max measurement on the
@@ -713,8 +684,6 @@ mod windows_impl {
             endpoint_id: Option<String>,
             scope_viewers: Arc<AtomicUsize>,
             fft_size: Arc<AtomicUsize>,
-            harmonic_fold: Arc<AtomicBool>,
-            hires_peaks: Arc<AtomicBool>,
             reset_lufs: Arc<AtomicBool>,
             on_update: F,
             on_spectrum: G,
@@ -735,8 +704,6 @@ mod windows_impl {
                         &stop_thread,
                         &scope_viewers,
                         fft_size,
-                        harmonic_fold,
-                        hires_peaks,
                         reset_lufs,
                         on_update,
                         on_spectrum,
@@ -1384,7 +1351,7 @@ mod windows_impl {
     }
 
     /// Sub-bin frequency (Hz) of a maximum at linear bin `i`: [`interpolate_peak`] on the three
-    /// bins around it, in dB — the same refinement `find_peaks` applies to its peaks.
+    /// bins around it, in dB — the same refinement `peak_candidates` applies to its peaks.
     fn refined_hz(power: &[f32], i: usize, bin_hz: f32) -> f32 {
         let n = power.len();
         if i == 0 || i + 1 >= n {
@@ -1404,41 +1371,14 @@ mod windows_impl {
         }
     }
 
-    /// Up to [PEAK_COUNT] distinct spectral peaks in `power[0..n)` (raw, uniformly-spaced linear
-    /// FFT bins), ported from the frontend's former client-side `findPeaks` (see the module doc
-    /// above `PEAK_COUNT` for why it moved here): local maxima, prominent enough to be a real
-    /// peak rather than FFT noise (`PEAK_MIN_PROMINENCE_DB`), loud enough to be real content
-    /// rather than noise-floor ripple (`max_range_db`), spaced far enough apart that they aren't
-    /// all just one resonance's shoulder (`min_separation_octaves`), and — when `fold_harmonics`
-    /// is set — not an integer-ratio harmonic of a lower peak that's also present (`harmonic_of`).
-    /// Returns the *largest* qualifying peaks, then reorders them to ascending frequency —
-    /// picking by magnitude and presenting by frequency are different steps on purpose, so a
-    /// strong low-frequency hum and a quieter but still-qualifying high note both land in the
-    /// order a reader scans the axis, not loudest-first. Drops the original's plateau/tied-run
-    /// walk: that only existed for `db`'s display-side 1-decimal rounding, and raw `f32` power
-    /// values essentially never tie exactly.
-    ///
-    /// Test-only: the live spectrum path calls [`peak_candidates`] and [`pick_peaks`] itself, as it
-    /// keeps the candidates too (for the hover snap).
-    #[cfg(test)]
-    fn find_peaks(
-        power: &[f32],
-        power_scale: f32,
-        bin_hz: f32,
-        fold_harmonics: bool,
-        min_separation_octaves: f32,
-        max_range_db: f32,
-    ) -> Vec<SpectrumPeak> {
-        pick_peaks(&peak_candidates(power, power_scale, bin_hz, fold_harmonics, max_range_db), min_separation_octaves)
-    }
-
-    /// `find_peaks`' steps 1-3: the candidates, refined (`interpolate_peak`) and loudest first.
+    /// The spectral peaks in `power[0..n)` (raw, uniformly-spaced linear FFT bins), refined
+    /// (`interpolate_peak`) and loudest first: local maxima, prominent enough to be a real peak
+    /// rather than FFT noise (`PEAK_MIN_PROMINENCE_DB`) and within `PEAK_MAX_RANGE_DB` of the
+    /// loudest. No plateau/tied-run walk: raw `f32` power values essentially never tie exactly.
     fn peak_candidates(
         power: &[f32],
         power_scale: f32,
         bin_hz: f32,
-        fold_harmonics: bool,
-        max_range_db: f32,
     ) -> Vec<SpectrumPeak> {
         let n = power.len();
         if n < 3 {
@@ -1497,27 +1437,14 @@ mod windows_impl {
         // 2.5) Noise-floor gate: prominence alone can't tell a real quiet feature from the
         // floor's own statistical ripple — this can, since it's relative to the loudest thing
         // actually in the frame rather than each candidate's own immediate neighbours.
-        let quietest = loudest / ratio(max_range_db);
+        let quietest = loudest / ratio(PEAK_MAX_RANGE_DB);
         let audible: Vec<(usize, f32)> = prominent.into_iter().filter(|&(_, val)| val >= quietest).collect();
-
-        // 3) Harmonic folding: ascending frequency (bin index already is, for this uniformly-
-        // spaced array), so a later, higher partial can fold into a root added just before it in
-        // this same pass.
-        let mut roots: Vec<(usize, f32)> = Vec::new();
-        for &(i, val) in &audible {
-            let f = bin_hz * i as f32;
-            let is_harmonic =
-                fold_harmonics && roots.iter().any(|&(ri, _)| harmonic_of(f, bin_hz * ri as f32));
-            if !is_harmonic {
-                roots.push((i, val));
-            }
-        }
 
         // Refined before they're ranked, not after: a partial falling between two bins reads up
         // to ~1 dB low at its nearest bin (Hann scalloping — nothing interpolates it away with no
         // zero padding left, at the longest window), more than the gap between neighbouring
         // partials of a pulse train, so ranking by the bin level picked the wrong one of two.
-        let mut out: Vec<SpectrumPeak> = roots
+        let mut out: Vec<SpectrumPeak> = audible
             .into_iter()
             .map(|(i, _)| {
                 let v = [db(power[i - 1]), db(power[i]), db(power[i + 1])]; // min_bin >= 1, max_bin <= n - 1
@@ -1529,34 +1456,14 @@ mod windows_impl {
         out
     }
 
-    /// `find_peaks`' steps 4-5, on `candidates` loudest first (`peak_candidates`): a greedy pick
-    /// by level, skipping anything too close (in octaves) to an already-picked peak — otherwise
-    /// one broad resonance's own ripples could fill every remaining slot — then presented by
-    /// frequency, not the level order they were picked in. SpectrumScope's `pickPeaks` repeats
-    /// this on EQ-corrected levels; keep the two alike.
-    fn pick_peaks(candidates: &[SpectrumPeak], min_separation_octaves: f32) -> Vec<SpectrumPeak> {
-        let mut picked: Vec<SpectrumPeak> = Vec::new();
-        for c in candidates {
-            if picked.len() >= PEAK_COUNT {
-                break;
-            }
-            if picked.iter().any(|p| (c.hz / p.hz).log2().abs() < min_separation_octaves) {
-                continue;
-            }
-            picked.push(*c);
-        }
-        picked.sort_by(|a, b| a.hz.partial_cmp(&b.hz).unwrap_or(std::cmp::Ordering::Equal));
-        picked
-    }
-
     /// Parabolic (quadratic) interpolation across the three linear bins straddling a peak at
     /// integer index `i`, refining both its frequency and level to sub-bin precision — the
     /// standard technique for sub-bin FFT peak/pitch estimation, principled here because these
     /// are actual (Hann-windowed, zero-padded-for-interpolation) FFT bins with a smooth,
     /// well-behaved main lobe near an isolated tone. This used to run on `db`'s log-binned,
-    /// cross-bin-varying-kernel curve instead (see the module doc above `PEAK_COUNT`), where that
+    /// cross-bin-varying-kernel curve instead (see the note above `PEAK_CANDIDATES`), where that
     /// smoothness assumption broke down at high frequency and produced wildly wrong frequencies —
-    /// the bug `find_peaks` exists to fix by not running on that curve at all. Returns `i`
+    /// the bug `peak_candidates` exists to fix by not running on that curve at all. Returns `i`
     /// untouched at an array edge or where the fit is degenerate (denominator ~0, a genuinely
     /// flat top).
     fn interpolate_peak(v: &[f32], i: usize, n: usize) -> (f32, f32) {
@@ -1571,23 +1478,7 @@ mod windows_impl {
             return (i as f32, y0);
         }
         let d = (0.5 * (ym1 - yp1) / denom).clamp(-0.5, 0.5);
-        (i as f32 + d, y0 - 0.25 * (ym1 - yp1) * d)
-    }
-
-    /// Is `f` an integer multiple (2nd..[HARMONIC_MAX_N]th partial) of `root`, within
-    /// [HARMONIC_TOLERANCE_CENTS]? Used by `find_peaks` to fold a peak into a lower one's
-    /// harmonic series. Deliberately only tests the pairwise ratio between two *actually
-    /// detected* peaks — it doesn't try to infer an absent fundamental from its partials.
-    fn harmonic_of(f: f32, root: f32) -> bool {
-        if f <= root {
-            return false;
-        }
-        let n = (f / root).round();
-        if n < 2.0 || n > HARMONIC_MAX_N as f32 {
-            return false;
-        }
-        let cents = 1200.0 * (f / (n * root)).log2();
-        cents.abs() < HARMONIC_TOLERANCE_CENTS
+        (i as f32 + d, y0 + (-0.25 * (ym1 - yp1) * d).min(PEAK_MAX_REFINE_DB))
     }
 
     fn clamp_lufs(v: f64) -> f32 {
@@ -1642,10 +1533,6 @@ mod windows_impl {
                                     // a field, unlike that local, only because `reconfigure` needs
                                     // it again to recompute `raw_power_scale` on a tier change
         bin_hz: f32,               // Hz per linear (padded) FFT bin — uniform, unlike a log bin's
-        harmonic_fold: Arc<AtomicBool>, // live-toggleable; see `find_peaks`'s own doc
-        hires_peaks: Arc<AtomicBool>,   // live-toggleable; picks PEAK_MIN_SEPARATION_OCTAVES(_HIGH_RES)
-                                        // and PEAK_MAX_RANGE_DB(_HIGH_RES) at snapshot time — a
-                                        // separate choice from the window size (see `start`'s doc)
         idle_done: bool,           // the idle fade is over (`decay_idle`)
         fresh: bool,               // avg_power changed since the last `take_fresh` — see its doc
     }
@@ -1734,10 +1621,8 @@ mod windows_impl {
 
         /// `base_fft_size` is the app's stepless window-size slider value, passed straight through
         /// (clamped/snapped by [`snap_fft_size`]) — see [`BASE_FFT_SIZE`]/[`MAX_FFT_SIZE`]'s own
-        /// docs for what a larger one trades away. `harmonic_fold` is shared with the Tauri layer
-        /// (`HarmonicFoldState`) so toggling it takes effect immediately, no restart — same as
-        /// `base_fft_size` itself now, via `reconfigure` (see that method's own doc).
-        fn new(rate: u32, base_fft_size: usize, harmonic_fold: Arc<AtomicBool>) -> Self {
+        /// docs for what a larger one trades away. Changed live via `reconfigure`.
+        fn new(rate: u32, base_fft_size: usize) -> Self {
             let tp = Self::window_params(rate, base_fft_size);
             // The FFT is planned and run at a fixed total length — BASE_FFT_SIZE's own
             // ZERO_PAD_FACTOR×mult budget (see that constant's doc) — not analysis_size's own
@@ -1819,19 +1704,9 @@ mod windows_impl {
                 raw_power_scale,
                 padded_size,
                 bin_hz,
-                harmonic_fold,
-                hires_peaks: Arc::new(AtomicBool::new(false)),
                 fresh: false,
                 idle_done: false,
             }
-        }
-
-        /// Share a live "Hi-res peaks" flag with the Tauri layer (`HiResPeaksState`) — kept out of
-        /// `new`'s signature because it only matters to the real capture loop, not the analysis
-        /// itself, and defaults to off (the default gates) for everything else.
-        fn with_hires_peaks(mut self, hires_peaks: Arc<AtomicBool>) -> Self {
-            self.hires_peaks = hires_peaks;
-            self
         }
 
         /// Live-reconfigure the analysis window when the shared window-size setting changes — called
@@ -1995,16 +1870,7 @@ mod windows_impl {
                 Self::reduce(&self.avg_power, self.power_scale, self.raw_power_scale, self.bin_hz, &self.ranges);
             let (db_lin, db_lin_raw, peak_db_lin, peak_hz_lin) =
                 Self::reduce(&self.avg_power, self.power_scale, self.raw_power_scale, self.bin_hz, &self.ranges_lin);
-            let hires = self.hires_peaks.load(Ordering::Relaxed);
-            let separation = if hires { PEAK_MIN_SEPARATION_OCTAVES_HIGH_RES } else { PEAK_MIN_SEPARATION_OCTAVES };
-            let mut candidates = peak_candidates(
-                &self.avg_power,
-                self.power_scale,
-                self.bin_hz,
-                self.harmonic_fold.load(Ordering::Relaxed),
-                if hires { PEAK_MAX_RANGE_DB_HIGH_RES } else { PEAK_MAX_RANGE_DB },
-            );
-            let peaks = pick_peaks(&candidates, separation);
+            let mut candidates = peak_candidates(&self.avg_power, self.power_scale, self.bin_hz);
             candidates.truncate(PEAK_CANDIDATES);
             SpectrumUpdate {
                 db,
@@ -2018,9 +1884,8 @@ mod windows_impl {
                 signal,
                 f_min: SPEC_F_MIN,
                 f_max: SPEC_F_MAX,
-                peaks,
                 peak_candidates: candidates,
-                peak_separation_octaves: separation,
+                resolution_hz: self.bin_hz * self.padded_size as f32 / self.analysis_size as f32,
                 t_end: 0,
             }
         }
@@ -2134,8 +1999,6 @@ mod windows_impl {
         stop: &AtomicBool,
         scope_viewers: &AtomicUsize,
         fft_size: Arc<AtomicUsize>,
-        harmonic_fold: Arc<AtomicBool>,
-        hires_peaks: Arc<AtomicBool>,
         reset_lufs: Arc<AtomicBool>,
         on_update: F,
         on_spectrum: G,
@@ -2160,8 +2023,6 @@ mod windows_impl {
                 stop,
                 scope_viewers,
                 &fft_size,
-                &harmonic_fold,
-                &hires_peaks,
                 &reset_lufs,
                 &on_update,
                 &on_spectrum,
@@ -2340,8 +2201,6 @@ mod windows_impl {
         stop: &AtomicBool,
         scope_viewers: &AtomicUsize,
         fft_size: &Arc<AtomicUsize>,
-        harmonic_fold: &Arc<AtomicBool>,
-        hires_peaks: &Arc<AtomicBool>,
         reset_lufs: &Arc<AtomicBool>,
         on_update: &F,
         on_spectrum: &G,
@@ -2396,8 +2255,7 @@ mod windows_impl {
         // firing it pointlessly on the first tick below.
         reset_lufs.store(false, Ordering::Relaxed);
 
-        let mut spectrum = Spectrum::new(rate, fft_size.load(Ordering::Relaxed), harmonic_fold.clone())
-            .with_hires_peaks(hires_peaks.clone());
+        let mut spectrum = Spectrum::new(rate, fft_size.load(Ordering::Relaxed));
 
         audio_client.start_stream()?;
 
@@ -2754,7 +2612,7 @@ mod windows_impl {
         /// there's audio again.
         #[test]
         fn the_idle_fade_ends() {
-            let mut sp = Spectrum::new(48_000, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut sp = Spectrum::new(48_000, BASE_FFT_SIZE);
             let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 0.2).sin()).collect();
             sp.push(&tone);
             assert!(sp.take_fresh());
@@ -2829,10 +2687,9 @@ mod windows_impl {
         #[test]
         fn padded_transform_size_is_constant_across_tiers_at_a_fixed_rate() {
             let rate = 48_000u32;
-            let fold = || Arc::new(AtomicBool::new(false));
-            let base = Spectrum::new(rate, BASE_FFT_SIZE, fold()).avg_power.len();
-            let med = Spectrum::new(rate, MID_FFT_SIZE, fold()).avg_power.len();
-            let high = Spectrum::new(rate, MAX_FFT_SIZE, fold()).avg_power.len();
+            let base = Spectrum::new(rate, BASE_FFT_SIZE).avg_power.len();
+            let med = Spectrum::new(rate, MID_FFT_SIZE).avg_power.len();
+            let high = Spectrum::new(rate, MAX_FFT_SIZE).avg_power.len();
             assert_eq!(base, med, "Med should reuse Base's exact transform budget");
             assert_eq!(base, high, "High should reuse Base's exact transform budget too");
         }
@@ -2844,16 +2701,15 @@ mod windows_impl {
         /// is the reference and must not move.
         #[test]
         fn fft_hop_is_constant_across_tiers_at_a_fixed_rate() {
-            let fold = || Arc::new(AtomicBool::new(false));
             for rate in [44_100u32, 48_000, 96_000] {
-                let base = Spectrum::new(rate, BASE_FFT_SIZE, fold()).fft_hop;
-                let med = Spectrum::new(rate, MID_FFT_SIZE, fold()).fft_hop;
-                let high = Spectrum::new(rate, MAX_FFT_SIZE, fold()).fft_hop;
+                let base = Spectrum::new(rate, BASE_FFT_SIZE).fft_hop;
+                let med = Spectrum::new(rate, MID_FFT_SIZE).fft_hop;
+                let high = Spectrum::new(rate, MAX_FFT_SIZE).fft_hop;
                 assert_eq!(base, med, "Med's hop should match Base's at {rate} Hz");
                 assert_eq!(base, high, "High's hop should match Base's at {rate} Hz");
             }
-            assert_eq!(Spectrum::new(48_000, BASE_FFT_SIZE, fold()).fft_hop, 2048);
-            assert_eq!(Spectrum::new(96_000, BASE_FFT_SIZE, fold()).fft_hop, 4096, "hop duration holds at 96 kHz");
+            assert_eq!(Spectrum::new(48_000, BASE_FFT_SIZE).fft_hop, 2048);
+            assert_eq!(Spectrum::new(96_000, BASE_FFT_SIZE).fft_hop, 4096, "hop duration holds at 96 kHz");
         }
 
         /// `push` reports where each FFT step's window ends inside the pushed chunk — the
@@ -2862,7 +2718,7 @@ mod windows_impl {
         /// end, then one hop after another, none skipped.
         #[test]
         fn push_reports_where_each_step_ends() {
-            let mut spec = Spectrum::new(48_000, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(48_000, BASE_FFT_SIZE);
             let (size, hop) = (spec.analysis_size, spec.fft_hop);
             let chunk = vec![0.25f32; 480];
             let (mut fed, mut ends) = (0usize, Vec::new());
@@ -2883,7 +2739,7 @@ mod windows_impl {
         #[test]
         fn reconfigure_keeps_the_hop_constant() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let base_hop = spec.fft_hop;
             spec.reconfigure(rate, MAX_FFT_SIZE);
             assert_eq!(spec.fft_hop, base_hop);
@@ -2917,7 +2773,7 @@ mod windows_impl {
         #[test]
         fn reconfigure_to_an_arbitrary_size_keeps_the_plan_and_hop() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let padded = spec.avg_power.len();
             let hop = spec.fft_hop;
             spec.reconfigure(rate, 20_000);
@@ -2929,41 +2785,46 @@ mod windows_impl {
             assert_eq!(spec.analysis_size, 19_968);
         }
 
-        /// "Hi-res peaks" is its own live switch now, not implied by the window size: two equal
-        /// tones half an octave apart are both resolved at the *default* window, but the default
-        /// 1-octave separation gate collapses them into one reported peak until the flag is on —
-        /// and flipping it takes effect on the very next snapshot, with no new audio.
+        /// Not a check but a tool: runs every `*.f32` (48 kHz mono, raw) in `CAGEQ_PEAK_DUMP` through
+        /// the real analysis and writes the peaks of every FFT step next to it, as
+        /// `<name>.<window>.json`: `[[t_end_seconds, [hz, db, ...]], ...]`. For scoring
+        /// harmonicSeries.ts on signals with known content (cageq-app/spike/fundamentals):
+        /// `CAGEQ_PEAK_DUMP=<dir> cargo test -p cageq-monitor --release --lib dump_peak -- --ignored`
         #[test]
-        fn hires_peaks_toggle_switches_the_separation_gate_live() {
+        #[ignore = "writes files; needs CAGEQ_PEAK_DUMP"]
+        fn dump_peak_candidates() {
+            let dir = std::env::var("CAGEQ_PEAK_DUMP").expect("CAGEQ_PEAK_DUMP: a folder of .f32 files");
             let rate = 48_000u32;
-            let hires = Arc::new(AtomicBool::new(false));
-            let mut spec =
-                Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false))).with_hires_peaks(hires.clone());
-            let (f1, f2) = (1000.0f64, 1000.0 * 2f64.powf(0.5));
-            let mut buf = vec![0.0f32; 4096];
-            let mut n = 0u64;
-            while n < rate as u64 * 2 {
-                for s in buf.iter_mut() {
-                    let t = n as f64 / rate as f64;
-                    *s = (0.4 * (2.0 * std::f64::consts::PI * f1 * t).sin() + 0.4 * (2.0 * std::f64::consts::PI * f2 * t).sin()) as f32;
-                    n += 1;
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("f32") {
+                    continue;
                 }
-                spec.push(&buf);
+                let bytes = std::fs::read(&path).unwrap();
+                let x: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+                for size in [BASE_FFT_SIZE, MID_FFT_SIZE, MAX_FFT_SIZE] {
+                    let mut spec = Spectrum::new(rate, size);
+                    let mut steps = Vec::new();
+                    for (i, chunk) in x.chunks(480).enumerate() {
+                        if let Some(after) = spec.push(chunk) {
+                            let t = (i * 480 + chunk.len() - after) as f64 / rate as f64;
+                            let u = spec.snapshot(true);
+                            let peaks: Vec<String> = u.peak_candidates.iter().map(|p| format!("{:.3},{:.2}", p.hz, p.db)).collect();
+                            let curve: Vec<String> = u.db_raw.iter().map(|v| format!("{v:.2}")).collect();
+                            steps.push(format!("[{t:.4},[{}],[{}]]", peaks.join(","), curve.join(",")));
+                        }
+                    }
+                    std::fs::write(path.with_extension(format!("{size}.json")), format!("[{}]", steps.join(",\n"))).unwrap();
+                }
             }
-            let default_gate = spec.snapshot(true).peaks.len();
-            hires.store(true, Ordering::Relaxed);
-            let hires_gate = spec.snapshot(true).peaks.len();
-            assert_eq!(default_gate, 1, "0.5 octave apart is inside the default 1-octave gate");
-            assert!(hires_gate >= 2, "with Hi-res peaks on both tones should be reported, got {hires_gate}");
         }
 
         /// The budget itself still scales with the sample-rate `mult`, same as before this
         /// change — only the *tier* stopped growing the transform, not the rate.
         #[test]
         fn padded_transform_size_still_scales_with_sample_rate() {
-            let fold = || Arc::new(AtomicBool::new(false));
-            let at_48k = Spectrum::new(48_000, BASE_FFT_SIZE, fold()).avg_power.len();
-            let at_96k = Spectrum::new(96_000, BASE_FFT_SIZE, fold()).avg_power.len();
+            let at_48k = Spectrum::new(48_000, BASE_FFT_SIZE).avg_power.len();
+            let at_96k = Spectrum::new(96_000, BASE_FFT_SIZE).avg_power.len();
             assert!(at_96k > at_48k, "96 kHz ({at_96k}) should budget more than 48 kHz ({at_48k})");
         }
 
@@ -2973,7 +2834,7 @@ mod windows_impl {
         #[test]
         fn reconfigure_changes_tier_in_place_without_replanning_the_fft() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let padded_before = spec.avg_power.len();
             assert_eq!(spec.analysis_size, BASE_FFT_SIZE);
 
@@ -2999,7 +2860,7 @@ mod windows_impl {
         #[test]
         fn a_square_waves_harmonics_have_no_cliffs() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, MAX_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, MAX_FFT_SIZE);
             let total = rate as usize * 4;
             let mut buf = vec![0.0f32; 4096];
             let mut n0 = 0usize;
@@ -3036,7 +2897,7 @@ mod windows_impl {
         #[test]
         fn pure_tone_lobe_is_monotonic_each_side_of_peak() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let freq = 60.0f32;
             let amp = 0.5f32;
             let total_samples = rate as usize * 2; // 2s — well past SPEC_TAU_SECS settling
@@ -3096,7 +2957,7 @@ mod windows_impl {
         #[test]
         fn peak_db_recovers_a_full_scale_tone_that_db_droops() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let freq = 12_000.0f32;
             let amp = 1.0f32;
             let total_samples = rate as usize * 2; // 2s — well past SPEC_TAU_SECS settling
@@ -3149,7 +3010,7 @@ mod windows_impl {
         /// and the linear axis, read from the display bin a hover cursor at `freq` would snap to.
         fn peak_hz_error(freq: f64, noise_db: Option<f64>, fft_size: usize) -> (f64, f64) {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, fft_size, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, fft_size);
             let amp = 10f64.powf(-70.0 / 20.0);
             // Uniform white noise from a fixed-seed xorshift: RMS of uniform[-1, 1] is 1/sqrt(3).
             let noise_amp = noise_db.map_or(0.0, |db| 10f64.powf(db / 20.0) * 3f64.sqrt());
@@ -3250,7 +3111,7 @@ mod windows_impl {
         fn db_raw_recovers_a_swept_tone_without_dbs_dilution_droop() {
             let rate = 48_000u32;
             for freq in [200.0f32, 1000.0, 3000.0, 6000.0, 12000.0, 18000.0] {
-                let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+                let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
                 let amp = 1.0f32;
                 let total_samples = rate as usize * 2;
                 let mut phase = 0.0f64;
@@ -3322,7 +3183,7 @@ mod windows_impl {
             let step = (SPEC_F_MAX / SPEC_F_MIN).powf(1.0 / (N_LOG_POINTS as f32 - 1.0));
             let idx = |f: f32| ((f / SPEC_F_MIN).ln() / step.ln()).round() as usize;
             for tier in [BASE_FFT_SIZE, MAX_FFT_SIZE] {
-                let mut spec = Spectrum::new(rate, tier, Arc::new(AtomicBool::new(false)));
+                let mut spec = Spectrum::new(rate, tier);
                 let mut noise = crate::signal::PinkNoise::new();
                 let mut buf = vec![0.0f32; 4096];
                 let mut sum_raw = vec![0.0f32; N_LOG_POINTS];
@@ -3355,7 +3216,7 @@ mod windows_impl {
         #[test]
         fn db_raw_reads_pink_noise_flatter_than_db() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let mut noise = crate::signal::PinkNoise::new();
             let total_samples = rate as usize * 4; // longer settle — broadband, not a single tone
             let mut buf = vec![0.0f32; 4096];
@@ -3423,7 +3284,7 @@ mod windows_impl {
         fn near_equal_partials_rank_by_refined_level() {
             let rate = 48_000u32;
             for tier in [BASE_FFT_SIZE, MAX_FFT_SIZE] {
-                let mut spec = Spectrum::new(rate, tier, Arc::new(AtomicBool::new(false)));
+                let mut spec = Spectrum::new(rate, tier);
                 let step = 2.0 * std::f64::consts::PI * 100.0 / rate as f64;
                 let mut theta = 0.0f64;
                 let mut buf = vec![0.0f32; 4096];
@@ -3435,11 +3296,9 @@ mod windows_impl {
                     spec.push(&buf);
                 }
                 let u = spec.snapshot(true);
-                let top = u.peaks.iter().find(|p| (3000.0..4000.0).contains(&p.hz)).expect("a peak in the 3-4 kHz lobe");
-                assert!((top.hz - 3500.0).abs() < 1.0, "tier {tier}: picked {} Hz in the 3-4 kHz lobe, expected 3500", top.hz);
-                // The candidates are the same peaks, loudest first.
-                assert!(u.peak_candidates.windows(2).all(|w| w[0].db >= w[1].db));
-                assert!(u.peaks.iter().all(|p| u.peak_candidates.iter().any(|c| c.hz == p.hz)));
+                assert!(u.peak_candidates.windows(2).all(|w| w[0].db >= w[1].db), "loudest first");
+                let top = u.peak_candidates.iter().find(|p| (3000.0..4000.0).contains(&p.hz)).expect("a peak in the 3-4 kHz lobe");
+                assert!((top.hz - 3500.0).abs() < 1.0, "tier {tier}: {} Hz ranks first in the 3-4 kHz lobe, expected 3500", top.hz);
             }
         }
 
@@ -3462,6 +3321,24 @@ mod windows_impl {
             }
         }
 
+        /// Everything but the loudest peak is at the window's sidelobe level (Hann: -31.5 dB) or
+        /// under, i.e. nothing else is reported as a tone.
+        fn assert_only_sidelobes_besides(peaks: &[SpectrumPeak]) {
+            assert!(!peaks.is_empty(), "expected a peak");
+            assert!(peaks[1..].iter().all(|p| p.db < peaks[0].db - 29.0), "expected one tone, got {peaks:?}");
+        }
+
+        /// Sidelobes are read at their own level: on a frequency where the window's nulls fall
+        /// exactly on bins, the parabola through a sidelobe and a null overshot by up to 14 dB
+        /// (see `PEAK_MAX_REFINE_DB`).
+        #[test]
+        fn sidelobes_of_a_tone_on_a_bin_are_not_inflated() {
+            let rate = 48_000u32;
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
+            feed_tone(&mut spec, rate, 3_000.0); // bin 2048 of the padded transform
+            assert_only_sidelobes_besides(&spec.snapshot(true).peak_candidates);
+        }
+
         /// The actual regression case: a tone at a frequency with no special relationship to the
         /// bin grid (not a "nice" round number). The bug this whole feature fixes only shows up
         /// at the top of the spectrum, where the old log-bin approach's fractional-bin error
@@ -3470,12 +3347,12 @@ mod windows_impl {
         #[test]
         fn an_awkward_high_frequency_tone_is_found_accurately() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let freq = 15_437.0f32;
             feed_tone(&mut spec, rate, freq);
 
-            let peaks = spec.snapshot(true).peaks;
-            assert_eq!(peaks.len(), 1, "expected exactly one peak, got {peaks:?}");
+            let peaks = spec.snapshot(true).peak_candidates;
+            assert_only_sidelobes_besides(&peaks);
             let bin_hz = rate as f32 / (BASE_FFT_SIZE as f32 * ZERO_PAD_FACTOR as f32);
             let err = (peaks[0].hz - freq).abs();
             assert!(
@@ -3491,12 +3368,12 @@ mod windows_impl {
         #[test]
         fn a_round_frequency_tone_is_found_accurately() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             let freq = 1_000.0f32;
             feed_tone(&mut spec, rate, freq);
 
-            let peaks = spec.snapshot(true).peaks;
-            assert_eq!(peaks.len(), 1, "expected exactly one peak, got {peaks:?}");
+            let peaks = spec.snapshot(true).peak_candidates;
+            assert_only_sidelobes_besides(&peaks);
             let bin_hz = rate as f32 / (BASE_FFT_SIZE as f32 * ZERO_PAD_FACTOR as f32);
             assert!((peaks[0].hz - freq).abs() < bin_hz * 5.0);
         }
@@ -3504,12 +3381,12 @@ mod windows_impl {
         #[test]
         fn true_silence_reports_no_peaks() {
             let rate = 48_000u32;
-            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE, Arc::new(AtomicBool::new(false)));
+            let mut spec = Spectrum::new(rate, BASE_FFT_SIZE);
             spec.push(&vec![0.0f32; rate as usize * 2]);
-            assert!(spec.snapshot(true).peaks.is_empty());
+            assert!(spec.snapshot(true).peak_candidates.is_empty());
         }
 
-        /// Below this, `find_peaks` operates directly on synthetic power arrays rather than a
+        /// Below this, `peak_candidates` operates directly on synthetic power arrays rather than a
         /// real `Spectrum` — precise control over exact bin values, for the algorithmic cases
         /// that don't need a real FFT to exercise (silence-gate math aside, already covered above
         /// against the real pipeline).
@@ -3537,58 +3414,23 @@ mod windows_impl {
             // Bin 1 = 10 Hz (below 20 Hz); bin 2500 = 25000 Hz (above 20 kHz); bin 100 = 1000 Hz,
             // safely inside the displayed range and the one peak that should survive.
             let power = synth(3000, &[(1, -10.0), (100, -12.0), (2500, -10.0)]);
-            let peaks = find_peaks(&power, 1.0, TEST_BIN_HZ, false, 1.0, 60.0);
+            let peaks = peak_candidates(&power, 1.0, TEST_BIN_HZ);
             assert_eq!(peaks.len(), 1, "only the in-range peak should be reported, got {peaks:?}");
             assert!((peaks[0].hz - 1000.0).abs() < TEST_BIN_HZ * 2.0);
         }
 
         #[test]
-        fn harmonic_folding_collapses_a_series_to_its_root() {
-            // Root at bin 100 (1000 Hz) plus its 2nd/3rd/4th partials, all loud and prominent.
-            // Near-zero minimum separation so this test isolates harmonic folding from the
-            // (separately tested) octave-separation gate.
-            let power = synth(2000, &[(100, -10.0), (200, -12.0), (300, -14.0), (400, -16.0)]);
-            let folded = find_peaks(&power, 1.0, TEST_BIN_HZ, true, 0.001, 60.0);
-            assert_eq!(folded.len(), 1, "harmonics should fold into the one root, got {folded:?}");
-            assert!((folded[0].hz - 1000.0).abs() < TEST_BIN_HZ * 2.0);
-
-            let unfolded = find_peaks(&power, 1.0, TEST_BIN_HZ, false, 0.001, 60.0);
-            assert_eq!(unfolded.len(), 4, "with folding off, all four should stand alone");
-        }
-
-        #[test]
-        fn peaks_closer_than_the_minimum_separation_are_dropped() {
-            // Two peaks 0.1 octave apart (bins 100 and 107 ~ 1000/1070 Hz) — well inside a
-            // 1-octave minimum separation, so only the louder one should survive.
-            let power = synth(2000, &[(100, -10.0), (107, -20.0)]);
-            let peaks = find_peaks(&power, 1.0, TEST_BIN_HZ, false, 1.0, 60.0);
-            assert_eq!(peaks.len(), 1);
-            assert!((peaks[0].hz - 1000.0).abs() < TEST_BIN_HZ * 2.0);
-        }
-
-        #[test]
-        fn at_most_peak_count_peaks_are_reported() {
-            // Eight well-separated, equally loud peaks (1 octave apart, right at the default
-            // separation gate — none of them collide with it) — only PEAK_COUNT should come back.
-            let peaks_db: Vec<(usize, f32)> = (0..8).map(|k| (100 * 2usize.pow(k), -10.0)).collect();
-            let power = synth(20_000, &peaks_db);
-            let found = find_peaks(&power, 1.0, TEST_BIN_HZ, false, 1.0, 60.0);
-            assert_eq!(found.len(), PEAK_COUNT);
-        }
-
-        #[test]
         fn a_quiet_candidate_far_below_the_loudest_is_gated_out() {
-            // Two peaks 45dB apart, past PEAK_MAX_RANGE_DB's default 30dB — only the loud one
-            // should qualify.
-            let power = synth(2000, &[(100, -10.0), (300, -55.0)]);
-            let peaks = find_peaks(&power, 1.0, TEST_BIN_HZ, false, 1.0, PEAK_MAX_RANGE_DB);
+            // Two peaks 65 dB apart, past PEAK_MAX_RANGE_DB — only the loud one should qualify.
+            let power = synth(2000, &[(100, -10.0), (300, -75.0)]);
+            let peaks = peak_candidates(&power, 1.0, TEST_BIN_HZ);
             assert_eq!(peaks.len(), 1);
             assert!((peaks[0].hz - 1000.0).abs() < TEST_BIN_HZ * 2.0);
         }
     }
 
     /// First loudness-side tests in this crate — everything up to here only exercised
-    /// `Spectrum`/`find_peaks`. Drives `ebur128::EbuR128` directly (no WASAPI needed, same
+    /// `Spectrum`/`peak_candidates`. Drives `ebur128::EbuR128` directly (no WASAPI needed, same
     /// "test the underlying machinery" approach `tests/decimation_spike.rs` already takes for
     /// `Spectrum`), so this is really a test of *this crate's own integration* (which mode flags
     /// are enabled, that a reset actually reaches every field) rather than re-proving `ebur128`'s
@@ -3686,8 +3528,6 @@ mod stub {
             _endpoint_id: Option<String>,
             _scope_viewers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
             _fft_size: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-            _harmonic_fold: std::sync::Arc<std::sync::atomic::AtomicBool>,
-            _hires_peaks: std::sync::Arc<std::sync::atomic::AtomicBool>,
             _reset_lufs: std::sync::Arc<std::sync::atomic::AtomicBool>,
             _on_update: F,
             _on_spectrum: G,

@@ -481,6 +481,7 @@ select:disabled {
    (§ chart-wrap aspect-ratio, above). */
 .chart-legend-host {
   min-height: 1.9rem;
+  container: legend / inline-size; /* `.ss-readout` has a two-line form */
 }
 /* The "Emergency clipping protection" notice — a child of `.chart-wrap` (App.tsx), OVERLAID on the
    instrument's top-left corner rather than laid out anywhere: it flips on/off as gain and preamp
@@ -874,9 +875,9 @@ select:disabled {
 /* Numeric peak readout: level + frequency of each cross marked on the tube above (up to
    PEAK_COUNT). The trail's own long afterglow already shows *where* the spectrum has recently been
    at a glance; this is the exact numbers for it, which glow and persistence can't render precisely.
-   A fixed grid, ONE EXPLICIT COLUMN PER PEAK INDEX (`repeat(5, 6.7rem)` — 5 == PEAK_COUNT,
-   6.7rem == .ss-peak-hz + the internal gap + .ss-peak-db below; keep both in sync if either
-   changes) — not `justify-content: center` on a flex row, which was tried first and made things
+   A fixed grid, ONE EXPLICIT COLUMN PER PEAK INDEX (`repeat(5, 7.75rem)` — 5 == PEAK_COUNT,
+   7.75rem == .ss-peak-hz + .ss-peak-note + .ss-peak-db below and the two gaps; keep them in sync if
+   any changes) — not `justify-content: center` on a flex row, which was tried first and made things
    worse, not better: even with every chip's own width pinned down (`.ss-peak-hz`/`.ss-peak-db`
    below), CENTERING THE GROUP means the group's total on-screen position still depends on how much
    of it is visually "there", so a change in how many peaks are populated shifted the whole row
@@ -886,8 +887,11 @@ select:disabled {
    sibling of `.vs-screen` inside `.spectrumscope-wrap` any more — see that rule's own doc. */
 .ss-readout {
   display: grid;
-  grid-template-columns: repeat(5, 6.7rem);
-  column-gap: 1.1rem;
+  grid-template-columns: repeat(5, 7.75rem);
+  column-gap: 0.8rem;
+  /* Only as wide as the tube: the host runs on under the meter, whose own numbers hang down into it.
+     `.meter-col`'s width and `.chart-row`'s gap. */
+  margin-right: calc(104px + 0.6rem);
   overflow-x: auto;
   font-size: 0.72rem;
   opacity: 0.85;
@@ -897,7 +901,7 @@ select:disabled {
    this panel) for a consistent look. */
 .ss-peak {
   display: flex;
-  column-gap: 0.4rem;
+  column-gap: 0.25rem;
   font-weight: 600;
 }
 /* An empty slot (SpectrumScope.tsx's PEAK_PLACEHOLDER_HZ/DB) dims toward the theme background
@@ -907,15 +911,18 @@ select:disabled {
 .ss-peak-empty {
   opacity: 0.4;
 }
+/* A harmonic steps back behind the fundamentals, like its smaller cross. */
+.ss-peak-harmonic {
+  opacity: 0.6;
+}
 /* Fixed-width fields within a chip. `min-width` (an earlier version of this rule) still let a
    longer string — most visibly a unit change, "999 Hz" -> "1.00 kHz" as a peak crosses 1kHz —
    widen the box past it and shove every later chip sideways; the whole point here is a width the
    content can NEVER exceed, so it has to be a true `width`, with `overflow: hidden` as a backstop.
-   Sized from measured (not guessed) pixel widths at this rule's actual font: every kHz-form hz
-   string is a constant 46.11px (`fmtPeakHz`'s `.toFixed(2)`/`.toFixed(1)` branches always produce
-   exactly 8 characters), and "-119.9 dB" (near the backend's noise floor) measured 51.23px — both
-   with a little rounding slack on top. Right-aligned so the digits (tabular-nums, `.ss-readout`
-   above) line up chip-to-chip too, not just hold still frame-to-frame. */
+   Sized from measured (not guessed) pixel widths at this rule's actual font: "19.9 kHz" is 46.1px
+   and "-99.9 dB" about 45px; SpectrumScope's `writeSlot` drops a decimal where a string would get
+   longer. Right-aligned so the digits (tabular-nums, `.ss-readout` above) line up chip-to-chip too,
+   not just hold still frame-to-frame. */
 .ss-peak-hz {
   display: inline-block;
   width: 3rem;
@@ -923,12 +930,34 @@ select:disabled {
   white-space: nowrap;
   text-align: right;
 }
+/* The note, or which harmonic it is ("×64"). "A♯10" (above 16 kHz) is the one string a little too
+   long: it runs into the gap rather than being cut. */
+.ss-peak-note {
+  display: inline-block;
+  width: 1.4rem;
+  white-space: nowrap;
+}
 .ss-peak-db {
   display: inline-block;
-  width: 3.3rem;
+  width: 2.85rem;
   overflow: hidden;
   white-space: nowrap;
   text-align: right;
+}
+
+/* Where the tube is too narrow for the row (42rem, plus the meter's 104px + 0.6rem): the level goes
+   below the frequency. Two lines fit the host's `min-height`, so nothing moves. */
+@container legend (max-width: 49.15rem) {
+  .ss-readout {
+    grid-template-columns: repeat(5, 4.65rem);
+    line-height: 1.25;
+  }
+  .ss-peak {
+    flex-wrap: wrap;
+  }
+  .ss-peak-db {
+    width: 3rem;
+  }
 }
 
 /* Vectorscope view: an always-dark "instrument screen" (it's square, the chart is wide), framed

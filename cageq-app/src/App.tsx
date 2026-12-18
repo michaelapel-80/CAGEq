@@ -8,7 +8,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { LANGS, setLang, type LangCode } from "./i18n";
 import { loudnessDb } from "./kWeighting";
 import { Band, composedCurveDb, expandHighPass, expandTilts, highPassFc, HP_DEFAULT, logGrid, type ResponseModel, TILT_HI_HZ, TILT_LO_HZ, TILT_MAX_SLOPE } from "./biquad";
-import { EqChart, EQ_V_INSET_FRAC, Marker, PHASE_COLOR, PhaseCurve, RefCurve, Series, SpectrumData, SPEC_FFT_DEFAULT, SPEC_FFT_MIN, snapFftSize } from "./EqChart";
+import { EqChart, EQ_V_INSET_FRAC, Marker, PHASE_COLOR, PhaseCurve, RefCurve, Series, SpectrumData, SPEC_FFT_DEFAULT, snapFftSize } from "./EqChart";
 import { ImpulseChart } from "./NerdCharts";
 import { appZoom, fitAppToWindow } from "./appZoom";
 import { GAIN_MAX, GAIN_MIN, ToneGrid } from "./ToneGrid";
@@ -719,14 +719,12 @@ function App() {
     localStorage.setItem("cageq-theme", theme);
   }, [theme]);
   const cycleTheme = () => setTheme((t) => (t === "auto" ? "light" : t === "light" ? "dark" : "auto"));
-  // Spectrum analyzer window size, harmonic folding and Hi-res peaks — all lifted out of SpectrumScope's own
-  // per-view tune-panel state because both run backend-side, on the one shared monitor
-  // (cageq-monitor's `Spectrum`/`find_peaks`), so two open spectrum views would otherwise show
-  // inconsistent control state while only one is actually in effect. Both are live-adjustable
-  // without restarting the monitor: `fftSize` reconfigures the running `Spectrum` in place (see
+  // Spectrum analyzer window size — lifted out of SpectrumScope's own per-view tune-panel state
+  // because it runs backend-side, on the one shared monitor (cageq-monitor's `Spectrum`), so two
+  // open spectrum views would otherwise show inconsistent control state while only one is actually
+  // in effect. Live-adjustable without restarting the monitor: `fftSize` reconfigures the running `Spectrum` in place (see
   // `Spectrum::reconfigure`'s own doc for why a window-size change never needs to reopen the WASAPI
-  // session), the same way harmonic folding already toggled live. Each fires its own Tauri
-  // command directly from the setter's effect below, independent of Meter's start/stop lifecycle.
+  // session). Fires its own Tauri command directly from the setter's effect below, independent of Meter's start/stop lifecycle.
   const [specFftSize, setSpecFftSize] = useState<number>(() => {
     const stored = localStorage.getItem("cageq-spec-fft-size");
     return stored === null ? SPEC_FFT_DEFAULT : snapFftSize(Number(stored));
@@ -735,25 +733,6 @@ function App() {
     localStorage.setItem("cageq-spec-fft-size", String(specFftSize));
     invoke("set_spectrum_fft_size", { fftSize: specFftSize }).catch(() => {});
   }, [specFftSize]);
-  // "Hi-res peaks" is its own switch now. Before it existed, the backend implied it for any window
-  // longer than the minimum — so with no stored choice yet, carry that over rather than silently
-  // changing how peaks behave for someone who'd picked a long window. A fresh install (no stored
-  // window either) starts with it off, even though its default window is above the minimum.
-  const [specHiResPeaks, setSpecHiResPeaks] = useState<boolean>(() => {
-    const stored = localStorage.getItem("cageq-spec-hires");
-    if (stored !== null) return stored === "1";
-    const storedWindow = localStorage.getItem("cageq-spec-fft-size");
-    return storedWindow !== null && snapFftSize(Number(storedWindow)) > SPEC_FFT_MIN;
-  });
-  useEffect(() => {
-    localStorage.setItem("cageq-spec-hires", specHiResPeaks ? "1" : "0");
-    invoke("set_spectrum_hires_peaks", { hires: specHiResPeaks }).catch(() => {});
-  }, [specHiResPeaks]);
-  const [specHarmonicFold, setSpecHarmonicFold] = useState<boolean>(() => localStorage.getItem("cageq-spec-fold") === "1");
-  useEffect(() => {
-    localStorage.setItem("cageq-spec-fold", specHarmonicFold ? "1" : "0");
-    invoke("set_spectrum_harmonic_fold", { fold: specHarmonicFold }).catch(() => {});
-  }, [specHarmonicFold]);
   // Live post-EQ spectrum (loopback FFT) drawn on the chart. The Meter component owns start/stop
   // of the capture; here we just subscribe to the spectrum stream it produces (a Channel-backed
   // bus, see streams.ts — not `listen` events, whose per-event webview eval churned WebView2's
@@ -3550,10 +3529,6 @@ function App() {
                         sampleRate={sampleRate ?? undefined}
                         fftSize={specFftSize}
                         onFftSizeChange={setSpecFftSize}
-                        harmonicFold={specHarmonicFold}
-                        onHarmonicFoldChange={setSpecHarmonicFold}
-                        hiResPeaks={specHiResPeaks}
-                        onHiResPeaksChange={setSpecHiResPeaks}
                         onLinearChange={setSpecLinear}
                       />
                     ) : (

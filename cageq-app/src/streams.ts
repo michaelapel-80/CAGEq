@@ -191,7 +191,7 @@ function decodeSpectrum(time: number, a: Float32Array[]): SpectrumData {
     signal: h[0] === 1,
     f_min: h[1],
     f_max: h[2],
-    peak_separation_octaves: h[3],
+    resolution_hz: h[3],
     db: Array.from(a[1]),
     peak_db: Array.from(a[2]),
     peak_hz: Array.from(a[3]),
@@ -200,8 +200,7 @@ function decodeSpectrum(time: number, a: Float32Array[]): SpectrumData {
     peak_db_lin: Array.from(a[6]),
     peak_hz_lin: Array.from(a[7]),
     db_lin_raw: Array.from(a[8]),
-    peaks: toPairs(a[9]),
-    peak_candidates: toPairs(a[10]),
+    peak_candidates: toPairs(a[9]),
     t_end: time,
   };
 }
