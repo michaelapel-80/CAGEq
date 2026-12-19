@@ -45,7 +45,7 @@ export class NoteLabels {
     const left = new Set(this.labels);
     for (const e of entries) {
       if (e.role === "harmonic" || !e.live) continue; // a kept one is on its way out: let its name fade
-      const pitch = noteNumber(e.hz);
+      const pitch = noteNumber(e.calmHz);
       let best: Label | null = null;
       let dist = STAY_SEMITONES;
       for (const l of left) {

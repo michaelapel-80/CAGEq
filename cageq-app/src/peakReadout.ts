@@ -9,9 +9,14 @@ export const PEAK_COUNT = 5;
 
 export type Role = "fundamental" | "harmonic" | "missing";
 export type PeakEntry = {
+  /** Where its peak is now: for the cross, which rides on the curve. */
   hz: number;
   /** Null for a missing fundamental: it has no level of its own. */
   db: number | null;
+  /** The same to be read, as a number or a note: without the jitter of a narrow band of noise, which
+   *  wanders over a semitone or two with every update (`calm`). */
+  calmHz: number;
+  calmDb: number | null;
   role: Role;
   /** Which harmonic it is (1 for a fundamental). */
   n: number;
@@ -46,6 +51,16 @@ const MISSING_ON = ROLE_MAX;
  *  some Hz, for a kick's falling pitch. */
 const SAME_OCTAVES = 1 / 24;
 const SAME_MIN_HZ = 8;
+/** The same for a strong one (not `weak`) that has nothing nearer: a narrow band of noise (the tunable
+ *  tone's is a semitone wide) is a few spikes, and which is the highest changes with every update.
+ *  Each jump made a new peak, with the old one's mark frozen beside it till it ran out. */
+const SAME_STRONG_OCTAVES = 1 / 10;
+/** A peak this far under the loudest, dB, must have held still for this many updates to be shown. The
+ *  slopes of a band of noise ripple, and each ripple is a peak for a moment. */
+const WEAK_DB = 15;
+const WEAK_STEADY = 6;
+/** Updates `calm` averages over. */
+const CALM_UPDATES = 8;
 /** How far a pitch may wander and still hold still, semitones, and how far back that's followed,
  *  updates. */
 const STEADY_SEMITONES = 0.5;
@@ -70,8 +85,9 @@ type Track = Item & {
   shown: boolean;
   /** Updates since it was last found: 0 is live. */
   missed: number;
-  /** Its frequency in the last STEADY_MAX updates. */
+  /** Its frequency, and level, in the last STEADY_MAX updates it was found in. */
   recent: number[];
+  recentDb: number[];
 };
 
 const steadyFor = (recent: readonly number[]) => {
@@ -83,6 +99,18 @@ const steadyFor = (recent: readonly number[]) => {
     if (12 * Math.log2(high / low) > STEADY_SEMITONES) return recent.length - 1 - i;
   }
   return recent.length;
+};
+
+/** The last of `recent`, or their average if they only go back and forth: noise, or a vibrato. What
+ *  moves one way (a slide, a kick's fall, a note dying away) isn't held back. */
+const calm = (recent: readonly number[]) => {
+  const r = recent.slice(-CALM_UPDATES);
+  const last = r[r.length - 1];
+  let path = 0;
+  for (let i = 1; i < r.length; i++) path += Math.abs(r[i] - r[i - 1]);
+  if (path === 0) return last;
+  const oneWay = Math.min(1, Math.max(0, (Math.abs(last - r[0]) / path - 0.4) / 0.4));
+  return oneWay * last + (1 - oneWay) * (r.reduce((sum, v) => sum + v, 0) / r.length);
 };
 
 const apart = (hz: number, from: readonly { hz: number }[]) => from.every((e) => Math.abs(Math.log2(e.hz / hz)) >= MIN_SPACING);
@@ -103,10 +131,14 @@ export class EntryMemory {
     const funds: Item[] = inRange.map((s) => ({ hz: s.hz, db: s.db, total: s.total, n: 1 }));
     const harms: Item[] = inRange.flatMap((s) => s.partials.filter((p) => p.n > 1 && p.onCurve).map((p) => ({ hz: p.hz, db: p.db, total: p.db, n: p.n })));
 
+    const items = [...funds];
+    for (const h of harms) if (!items.some((t) => Math.abs(t.hz / h.hz - 1) < 0.01)) items.push(h);
+    const loudest = Math.max(...funds.map((f) => f.db ?? -Infinity));
+
     const left = new Set(this.tracks);
-    const claim = (hz: number) => {
+    const claim = (hz: number, octaves: number) => {
       let best: Track | null = null;
-      let dist = Math.max(hz * (2 ** SAME_OCTAVES - 1), SAME_MIN_HZ);
+      let dist = Math.max(hz * (2 ** octaves - 1), SAME_MIN_HZ);
       for (const t of left) {
         const d = Math.abs(t.hz - hz);
         if (d <= dist) {
@@ -117,9 +149,14 @@ export class EntryMemory {
       if (best) left.delete(best);
       return best;
     };
+    const claimed = items.map((i) => claim(i.hz, SAME_OCTAVES));
+    items.forEach((item, i) => {
+      if (!claimed[i] && (item.db ?? -Infinity) > loudest - WEAK_DB) claimed[i] = claim(item.hz, SAME_STRONG_OCTAVES);
+    });
     const next: Track[] = [];
-    const feed = (item: Item, fund: boolean) => {
-      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, recent: [] };
+    items.forEach((item, i) => {
+      const fund = i < funds.length;
+      const t = claimed[i] ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, recent: [], recentDb: [] };
       const lost = item.db === null;
       // A lost one keeps its last level, and one shown as a harmonic still its number while it's
       // found to be a fundamental.
@@ -129,9 +166,7 @@ export class EntryMemory {
       // Not straight to 0: if its peak comes back, the one role lasts till the other is there.
       t.lost = lost ? Math.min(MISSING_ON, t.lost + 1) : Math.max(0, t.lost - 2);
       next.push(t);
-    };
-    for (const f of funds) feed(f, true);
-    for (const h of harms) if (!next.some((t) => Math.abs(t.hz / h.hz - 1) < 0.01)) feed(h, false);
+    });
     for (const t of left) {
       // In no series this time. Still there on the curve: nothing is known against it.
       const there = peaks.find((p) => p.onCurve && Math.abs(Math.log2(p.hz / t.hz)) < SAME_OCTAVES);
@@ -147,7 +182,10 @@ export class EntryMemory {
       next.push(t);
     }
     for (const t of next) {
-      t.recent = [...t.recent, t.hz].slice(-STEADY_MAX);
+      if (t.missed === 0) {
+        t.recent = [...t.recent, t.hz].slice(-STEADY_MAX);
+        if (t.db !== null) t.recentDb = [...t.recentDb, t.db].slice(-STEADY_MAX);
+      }
       t.isFund = t.fund >= ROLE_ON || (t.isFund && t.fund > 0);
       t.isHarm = t.harm >= ROLE_ON || (t.isHarm && t.harm > 0);
       t.isLost = t.lost >= MISSING_ON || (t.isLost && t.lost > 0);
@@ -163,24 +201,27 @@ export class EntryMemory {
     const funds = found.filter((t) => !leftover(t, found));
     const level = (t: Track) => (t.isFund ? (t.db ?? t.total) : t.total);
     const top = Math.max(...funds.map((t) => t.total));
+    const loudest = Math.max(...funds.map(level));
+    const weak = (t: Track) => !t.shown && !t.isLost && level(t) < loudest - WEAK_DB && steadyFor(t.recent) < WEAK_STEADY;
     const alone: Track[] = [];
     // By their own level here, not the series': a cross belongs on the top of its cluster. (A missing
     // one has only its series' level.)
     for (const t of funds.sort((a, b) => level(b) + keep(b) - level(a) - keep(a))) {
-      if (t.total + keep(t) > top - SERIES_RANGE_DB && apart(t.hz, alone)) alone.push(t);
+      if (!weak(t) && t.total + keep(t) > top - SERIES_RANGE_DB && apart(t.hz, alone)) alone.push(t);
     }
     const listed = alone.sort((a, b) => b.total + keep(b) - a.total - keep(a)).slice(0, PEAK_COUNT);
     const harms = this.tracks.filter((t) => t.isHarm && !t.isFund && !t.isLost).sort((a, b) => (b.db ?? 0) + keep(b) - (a.db ?? 0) - keep(a));
     for (const t of harms) {
       if (listed.length >= PEAK_COUNT) break;
-      if (listed.length && apart(t.hz, listed) && !leftover(t, listed)) listed.push(t);
+      if (listed.length && !weak(t) && apart(t.hz, listed) && !leftover(t, listed)) listed.push(t);
     }
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        const now = { hz: t.hz, live: t.missed === 0, steady: steadyFor(t.recent) };
-        if (t.isFund) return { ...now, db: t.db, role: "fundamental", n: 1 };
-        return t.isLost ? { ...now, db: null, role: "missing", n: 1 } : { ...now, db: t.db, role: "harmonic", n: t.n };
+        const now = { hz: t.hz, calmHz: 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: steadyFor(t.recent) };
+        if (!t.isFund && t.isLost) return { ...now, db: null, calmDb: null, role: "missing", n: 1 };
+        const level = { db: t.db, calmDb: t.recentDb.length ? calm(t.recentDb) : t.db };
+        return t.isFund ? { ...now, ...level, role: "fundamental", n: 1 } : { ...now, ...level, role: "harmonic", n: t.n };
       })
       .sort((a, b) => a.hz - b.hz);
   }

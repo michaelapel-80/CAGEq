@@ -541,13 +541,13 @@ export function SpectrumScope({
       if (!slot || !hz || !db || !nth) return;
       // One decimal less where the brackets or a third digit would make it too long for its field.
       const missingHz = (f: number) => (f < 1000 ? fmtReadoutHz(f) : `${(f / 1000).toFixed(f < 10000 ? 1 : 0)} kHz`);
-      hz.textContent = !e ? PEAK_PLACEHOLDER_HZ : e.role === "missing" ? `(${missingHz(e.hz)})` : fmtReadoutHz(e.hz);
-      db.textContent = !e ? PEAK_PLACEHOLDER_DB : e.db === null ? "" : `${e.db.toFixed(e.db > -99.95 ? 1 : 0)} dB`;
+      hz.textContent = !e ? PEAK_PLACEHOLDER_HZ : e.role === "missing" ? `(${missingHz(e.calmHz)})` : fmtReadoutHz(e.calmHz);
+      db.textContent = !e ? PEAK_PLACEHOLDER_DB : e.calmDb === null ? "" : `${e.calmDb.toFixed(e.calmDb > -99.95 ? 1 : 0)} dB`;
       // A fundamental's note is above its cross (noteLabels.ts).
       nth.textContent = e?.role === "harmonic" ? `×${e.n}` : "";
       // Same Fc→hue mapping ToneGrid's Fc readout uses, at the same full strength — a peak's
       // frequency reads as the same colour here as a band tuned to it would there.
-      slot.style.color = e ? fcHue(e.hz) : "";
+      slot.style.color = e ? fcHue(e.calmHz) : "";
       slot.classList.toggle("ss-peak-empty", !e);
       slot.classList.toggle("ss-peak-harmonic", e?.role === "harmonic");
     };
