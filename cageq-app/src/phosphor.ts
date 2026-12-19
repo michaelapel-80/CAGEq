@@ -365,11 +365,20 @@ export type Phosphor = {
    *     light ∝ E^2.2. (It used to be against the display's white instead, which also dimmed every
    *     trace by its colour's own brightness to the power gamma − 1: the accent's to ~0.64 at 2.2, a
    *     dim wash's to ~0.2 — see `contrastRetuneScale`.)
-   * Then the display's own limit, per channel (DISPLAY_SHOULDER). And `bloomWhite` (0 = none), not
+   * Then the display's own limit, per channel (DISPLAY_SHOULDER, `setCeiling`). And `bloomWhite` (0 = none), not
    * part of the light's path but of the look: how far the tight bloom tier turns from the beam's
    * hue to white of the same brightness (see FS_TIGHT).
    */
   setTone?(saturation: number, contrast: number, headroom?: number, bloomWhite?: number): void;
+  /**
+   * The most light a channel may show, against the display's white (1, the default), in effect from
+   * the next `commit()`. Above 1 the canvas holds half-float values that go on past white, for an
+   * HDR screen (hdrCanvas.ts): the shoulder reaches that much higher, and everything up to
+   * DISPLAY_SHOULDER stays as it is. Cheap to call every frame. False if the browser can't give the
+   * canvas such a buffer: it goes on showing up to white. Only with `linearLight`. `backdrop`: the
+   * colour behind the canvas, 0..255, for the halo over it (see GLSL_TONE's `shown`).
+   */
+  setCeiling?(ceiling: number, backdrop?: readonly [number, number, number]): boolean;
   /** True for the half-float GL backend; false when running the 8-bit canvas fallback. */
   readonly precise: boolean;
   dispose(): void;
@@ -417,7 +426,8 @@ float linearToSrgb1(float x){ return x < 0.0031308 ? x * 12.92 : 1.055 * pow(x, 
 // washes toward white — what an eye or a camera sees of an overdriven trace, whatever the
 // phosphor's colour. A soft shoulder from this much of the white up, not a hard clip, so the hue
 // turns smoothly rather than with a kink where each channel hits the top; below it, untouched
-// (the app's accent at full excitation reaches ~0.69 there).
+// (the app's accent at full excitation reaches ~0.69 there). On an HDR screen the top is higher
+// (uCeiling, see `Phosphor.setCeiling`), and the hue turns that much later.
 const DISPLAY_SHOULDER = 0.8;
 
 // The linear-light display stages (see `Phosphor.setTone`). A texel is premultiplied light, rgb =
@@ -426,13 +436,25 @@ const DISPLAY_SHOULDER = 0.8;
 // against the trace colour's own (uColourMax, see `noteColour`), which for one hue is N — and
 // works the same on halo light, which has no N of its own. `overexpose` is the display's limit,
 // per channel (see DISPLAY_SHOULDER).
-const GLSL_TONE = `uniform float uContrast, uColourMax;
+const GLSL_TONE = `uniform float uContrast, uColourMax, uCeiling; uniform vec3 uBackdrop;
 vec3 contrastLight(vec3 l){ float m = max(l.r, max(l.g, l.b)) / uColourMax; return m > 0.0 ? l * pow(m, uContrast - 1.0) : l; }
 vec3 overexpose(vec3 l){
   const float S = ${DISPLAY_SHOULDER.toFixed(2)};
-  return min(l, S) + (1.0 - S) * (1.0 - exp(-max(l - S, 0.0) / (1.0 - S)));
+  return min(l, S) + (uCeiling - S) * (1.0 - exp(-max(l - S, 0.0) / (uCeiling - S)));
 }
-float toneAlpha(float n){ return linearToSrgb1(min(pow(n, uContrast), 1.0)); }`;
+float toneAlpha(float n){ return linearToSrgb1(min(pow(n, uContrast), 1.0)); }
+// What the canvas gets: the light encoded, and its cover of the backdrop. Halo light covers nothing
+// by itself (it's added, see FS_COMPOSITE), and an 8-bit canvas adds it over the page as it is. An
+// HDR canvas doesn't: light with no alpha was dropped (the halo ended in a hard edge), and with
+// just a little its colour shifted. So there it covers as much as it lights, and brings along the
+// backdrop it covers.
+vec4 shown(vec3 l, float n){
+  vec3 c = linearToSrgb(overexpose(contrastLight(l)));
+  float a = toneAlpha(n);
+  if (uCeiling <= 1.0) return vec4(c, a);
+  float cover = max(a, min(max(c.r, max(c.g, c.b)), 1.0));
+  return vec4(c + (cover - a) * uBackdrop, cover);
+}`;
 
 // What a frame shows of the accumulator: the light's mean over the time the frame stays on screen,
 // not its value at the frame's start. A display holds each frame until the next, and the eye
@@ -549,7 +571,7 @@ ${GLSL_TONE}
 ${GLSL_FRAME_MEAN}
 void main(){
   vec4 c = frameMean(texture2D(uTex, vUv));
-  gl_FragColor = uLinear > 0.5 ? vec4(linearToSrgb(overexpose(contrastLight(c.rgb))), toneAlpha(c.a)) : c;
+  gl_FragColor = uLinear > 0.5 ? shown(c.rgb, c.a) : c;
 }`;
 
 // `strokeTrace`'s segments, one instance each: the shared quad (`aPos`, ±1 along and across the
@@ -959,7 +981,7 @@ void main(){
   vec3 wideC = uIntensityWide * texture2D(uBloomWide, vUv).rgb;
   if (uLinear > 0.5) {
     vec3 light = sharpC.rgb + tightC + wideC;
-    gl_FragColor = vec4(linearToSrgb(overexpose(contrastLight(light))), toneAlpha(sharpC.a));
+    gl_FragColor = shown(light, sharpC.a);
     return;
   }
   vec3 withTight = min(sharpC.rgb + tightC, 1.0);
@@ -1192,6 +1214,10 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
   // The trace colour's brightest channel, in light — what contrast measures against (GLSL_TONE).
   // Taken from the colour the caller draws with: one per phosphor in every view.
   let colourMax = 1;
+  // The display's limit (`setCeiling`), and whether the canvas's own buffer is half-float for it.
+  let ceiling = 1;
+  let backdrop: readonly [number, number, number] = [0, 0, 0];
+  let deepCanvas = false;
   const applyTone = (prog: WebGLProgram) => {
     const [k, contrast, headroom, bloomWhite] = tone;
     // FS_ACCUM's ceiling and initial slope: on a dark screen, N = uNmax (1 − e^(−uGain·E/uNmax))
@@ -1203,8 +1229,23 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
     gl.uniform1f(gl.getUniformLocation(prog, "uContrast"), contrast);
     gl.uniform1f(gl.getUniformLocation(prog, "uColourMax"), colourMax);
     gl.uniform1f(gl.getUniformLocation(prog, "uBloomWhite"), bloomWhite); // FS_TIGHT's
+    gl.uniform1f(gl.getUniformLocation(prog, "uCeiling"), ceiling);
+    gl.uniform3f(gl.getUniformLocation(prog, "uBackdrop"), backdrop[0] / 255, backdrop[1] / 255, backdrop[2] / 255);
   };
   for (const prog of tonePrograms) applyTone(prog);
+  // The canvas's buffer: half-float, or the 8-bit one it starts with. It keeps its format when the
+  // canvas is resized.
+  const RGBA16F = 0x881a;
+  const RGBA8 = 0x8058;
+  const setDeepCanvas = (deep: boolean): boolean => {
+    const g = gl as WebGLRenderingContext & { drawingBufferStorage?: (format: number, width: number, height: number) => void };
+    if (!g.drawingBufferStorage) return false;
+    while (gl.getError() !== gl.NO_ERROR && !gl.isContextLost()); // an older error isn't this call's
+    g.drawingBufferStorage(deep ? RGBA16F : RGBA8, target.width, target.height);
+    if (gl.getError() !== gl.NO_ERROR) return false;
+    deepCanvas = deep;
+    return true;
+  };
   const noteColour = (rgb: readonly [number, number, number]) => {
     const m = srgbToLinear1(Math.max(rgb[0], rgb[1], rgb[2]) / 255);
     if (m <= 0 || m === colourMax) return;
@@ -1858,6 +1899,17 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
       tone = [saturation, contrast, headroom, bloomWhite];
       for (const prog of tonePrograms) applyTone(prog);
     },
+    setCeiling(value, behind = backdrop) {
+      const deep = linear && value > 1;
+      if (deep !== deepCanvas && !setDeepCanvas(deep)) return false;
+      const next = deep ? value : 1;
+      if (next !== ceiling || behind.some((v, i) => v !== backdrop[i])) {
+        ceiling = next;
+        backdrop = behind;
+        for (const prog of tonePrograms) applyTone(prog);
+      }
+      return deep === value > 1;
+    },
     commit(dt, tau, tail = 1, doseMult = 1, bloomIntensity = 0, bloomWide = 0) {
       // Here too, not only where a frame draws: a canvas resized while nothing is drawn (a paused
       // scope, a spectrum without signal) otherwise ran the accumulator at the new size over
@@ -2273,14 +2325,24 @@ function restorable(target: HTMLCanvasElement, linear: boolean, first: Phosphor)
   if (first.addSweeps) p.addSweeps = (sweeps) => impl.addSweeps?.(sweeps);
   if (first.addColumns) p.addColumns = (cols) => impl.addColumns?.(cols);
   if (first.setTone) p.setTone = (saturation, contrast, headroom, bloomWhite) => impl.setTone?.(saturation, contrast, headroom, bloomWhite);
+  if (first.setCeiling) p.setCeiling = (ceiling, backdrop) => impl.setCeiling?.(ceiling, backdrop) ?? false;
   return p;
 }
 
 /** The `--accent` colour `el` sees, as [r,g,b]; [`ACCENT_RGB`] if it isn't a `#rrggbb`. Every view
  *  draws its trace in it. */
 export function accentRgb(el: Element): [number, number, number] {
-  const m = getComputedStyle(el).getPropertyValue("--accent").trim().match(/^#?([0-9a-f]{6})$/i);
-  if (!m) return [...ACCENT_RGB];
+  return cssRgb(el, "--accent") ?? [...ACCENT_RGB];
+}
+
+/** The colour behind the instruments' canvases (`--scope-bg`), as [r,g,b]. */
+export function backdropRgb(el: Element): [number, number, number] {
+  return cssRgb(el, "--scope-bg") ?? [0, 0, 0];
+}
+
+function cssRgb(el: Element, name: string): [number, number, number] | null {
+  const m = getComputedStyle(el).getPropertyValue(name).trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return null;
   const n = parseInt(m[1], 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }

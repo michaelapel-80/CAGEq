@@ -72,6 +72,8 @@ risks digital clipping or jarring level jumps.
 
 CAGEq ships its own oscilloscope, stereo vectorscope, spectrum analyzer, and level/LUFS meters,
 all fed by a live WASAPI loopback capture of the actual (post-EQ) output — not mockups.
+On a screen with HDR turned on in Windows, the vectorscope shows the dense parts of its trace brighter
+than white instead of washing them out; ordinary screenshots and recordings don't capture that.
 
 By default, the oscilloscope, vectorscope, and spectrum analyzer don't show that raw capture —
 they inverse-filter it back to the pre-EQ source image ("undistort"), so e.g. steady pink noise

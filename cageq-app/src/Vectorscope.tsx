@@ -9,7 +9,8 @@ import { scopeReader, soundQuiet } from "./streams";
 import { pageHidden } from "./pageHidden";
 import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
-import { accentRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
+import { createHdrCanvas, useHdrDeviceEpoch, useHdrScreen, type HdrCanvas } from "./hdrCanvas";
+import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT, beamScale, noteScopeTube } from "./appZoom";
@@ -57,6 +58,8 @@ type Params = {
   contrast: number; // the display response, intensity^contrast (phosphor.ts's setTone) — 1 = linear
   headroom: number; // how far past the display's white the phosphor saturates (phosphor.ts's setTone) — 1 = at white
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
+  hdr: boolean; // on an HDR screen, show light above white (hdrCanvas.ts)
+  hdrPeak: number; // how far above, times white (phosphor.ts's setCeiling)
   rotate: boolean;
   invert: boolean; // undistort: inverse-filter the loopback back to the pre-EQ source image
   labels: boolean; // the graticule's L/R/M/S letters
@@ -84,6 +87,8 @@ const DEFAULTS: Params = {
   contrast: 2.2,
   headroom: 1.8,
   bloomWhite: 0.2,
+  hdr: true,
+  hdrPeak: 4,
   rotate: false,
   invert: true,
   labels: true,
@@ -192,6 +197,7 @@ export function Vectorscope({
   const wrapRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLCanvasElement>(null);
   const trailRef = useRef<HTMLCanvasElement>(null);
+  const hdrCanvasRef = useRef<HTMLCanvasElement>(null);
   // This view's cursor on the scope playout clock (scopeClock.ts), read by the rAF loop: each frame
   // takes the audio played since the last one — a ref, so the stream never re-renders React.
   const readerRef = useRef<ScopeReader | null>(null);
@@ -252,6 +258,30 @@ export function Vectorscope({
   // Whether the trace is on the GPU: whether the GPU offers the path (set once the phosphor
   // exists, below).
   const [gpuTraceOk, setGpuTraceOk] = useState(false);
+  // On an HDR screen a second canvas over the trail's shows it with light above white (hdrCanvas.ts);
+  // everywhere else the trail's own canvas is what's seen, as ever. The render loop picks it up
+  // from the ref once it's ready, and swaps the two in the same frame.
+  const hdrScreen = useHdrScreen();
+  const hdrEpoch = useHdrDeviceEpoch();
+  const hdrRef = useRef<HdrCanvas | null>(null);
+  const hdrAvailable = hdrScreen && gpuTraceOk;
+  const hdrOn = hdrAvailable && params.hdr;
+  useEffect(() => {
+    const cv = hdrCanvasRef.current;
+    if (!hdrOn || !cv) return;
+    let made: HdrCanvas | null = null;
+    let gone = false;
+    void createHdrCanvas(cv).then((h) => {
+      if (gone) return h?.dispose();
+      made = h;
+      hdrRef.current = h;
+    });
+    return () => {
+      gone = true;
+      if (hdrRef.current === made) hdrRef.current = null;
+      made?.dispose();
+    };
+  }, [hdrOn, hdrEpoch]);
   const capped = fill && !gpuTraceOk && maxFillResRef.current !== null;
   const res = capped ? Math.min(rawRes, maxFillResRef.current!) : rawRes; // canvas backing-store resolution
 
@@ -362,6 +392,10 @@ export function Vectorscope({
     // half-float accumulator (phosphor.ts's `precise`).
     if (!phos.precise) console.warn("[Vectorscope] phosphor fell back to the 8-bit canvas accumulator (no half-float GPU support)");
     const [ar, ag, ab] = accentRgb(cv);
+    // The tube's colour, for the halo over it on an HDR canvas. Looked up again now and then: the theme
+    // can change while this runs.
+    let backdrop = backdropRgb(cv);
+    let backdropAt = 0;
 
     let last = performance.now();
     // Per-velocity-bucket segment buffers, reused across frames — replaces a fresh `Path2D` per
@@ -403,6 +437,8 @@ export function Vectorscope({
     let prevY = NaN;
     // The one segment of a beam standing still at the centre — see the idle branch.
     const restSeg = new Float32Array(5);
+
+    let hdrShown: boolean | null = null; // which of the two canvases is seen (hdrRef); null: not set yet
 
     const frameDue = frameGate(); // the optional frame-rate cap (frameLimit.ts)
     const render = (ts: number) => {
@@ -652,15 +688,27 @@ export function Vectorscope({
 
       // 3) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
+      let hdr = hdrRef.current;
+      if (hdr && now - backdropAt > 500) {
+        backdrop = backdropRgb(cv);
+        backdropAt = now;
+      }
+      if (phos.setCeiling?.(hdr ? p.hdrPeak : 1, backdrop) !== true) hdr = hdrRef.current = null;
       phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
-
+      hdr?.show(cv);
+      if ((hdr !== null) !== hdrShown) {
+        hdrShown = hdr !== null;
+        cv.style.visibility = hdrShown ? "hidden" : "";
+        const over = hdrCanvasRef.current;
+        if (over) over.style.visibility = hdrShown ? "" : "hidden";
+      }
     };
     const stop = restLoop({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
       hidden: pageHidden,
-      inputs: () => [paramsRef.current, cv.width, beamScale(fillRef.current, sideRef.current)],
+      inputs: () => [paramsRef.current, hdrRef.current, cv.width, beamScale(fillRef.current, sideRef.current)],
       settleMs: () => settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab]),
     });
     return () => {
@@ -683,6 +731,7 @@ export function Vectorscope({
     { key: "contrast", label: t("scope.contrast"), hint: t("scope.contrastHint"), min: 1, max: 3, step: 0.05 },
     { key: "headroom", label: t("scope.headroom"), hint: t("scope.headroomHint"), min: 0.5, max: 16, step: 0.1 },
     { key: "bloomWhite", label: t("scope.bloomWhite"), hint: t("scope.bloomWhiteHint"), min: 0, max: 1, step: 0.05 },
+    ...(hdrAvailable ? [{ key: "hdrPeak" as const, label: t("scope.hdrPeak"), hint: t("scope.hdrPeakHint"), min: 1, max: 8, step: 0.1 }] : []),
   ];
 
   // Inline (not fill): `.vectorscope-wrap:not(.fill)` is already an exact CSS square
@@ -696,6 +745,8 @@ export function Vectorscope({
       <div className="vs-screen" style={canvasStyle}>
         <canvas ref={gridRef} className="vectorscope-canvas vs-grid" width={res} height={res} style={canvasStyle} aria-hidden="true" />
         <canvas ref={trailRef} className="vectorscope-canvas vs-trail" width={res} height={res} style={canvasStyle} aria-hidden="true" />
+        {/* Sized by what it shows (hdrCanvas.ts); hidden until it shows something. */}
+        <canvas ref={hdrCanvasRef} className="vectorscope-canvas vs-trail" style={{ ...canvasStyle, visibility: "hidden" }} aria-hidden="true" />
         <div className="vs-tools">
           {onPopOut && (
             <button type="button" className="vs-tool" title={t("scope.popOut")} onClick={onPopOut}>
@@ -744,6 +795,7 @@ export function Vectorscope({
                     min={cc.min}
                     max={cc.max}
                     step={cc.step}
+                    disabled={cc.key === "hdrPeak" && !params.hdr}
                     value={params[cc.key] as number}
                     onChange={(e) => set(cc.key, Number(e.currentTarget.value) as Params[typeof cc.key])}
                   />
@@ -801,6 +853,12 @@ export function Vectorscope({
               <span className="vs-tune-label">{t("scope.undistort")}</span>
               <input name="vectorscope-invert" type="checkbox" checked={params.invert} onChange={(e) => set("invert", e.currentTarget.checked)} />
             </label>
+            {hdrAvailable && (
+              <label className="vs-tune-row vs-tune-check" title={t("scope.hdrHint")}>
+                <span className="vs-tune-label">{t("scope.hdr")}</span>
+                <input name="vectorscope-hdr" type="checkbox" checked={params.hdr} onChange={(e) => set("hdr", e.currentTarget.checked)} />
+              </label>
+            )}
             <FrameCapRow />
           </div>
         )}
