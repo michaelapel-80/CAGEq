@@ -27,8 +27,8 @@ export type PeakEntry = {
   live: boolean;
   /** For how many updates (42.7 ms each) its pitch has held still, at most STEADY_MAX. */
   steady: number;
-  /** It has a place that's remembered (`PLACE_ON`). */
-  placed: boolean;
+  /** It has gone and come back at the same place, as a kick does. */
+  returned: boolean;
 };
 
 /** A series this far under the strongest isn't listed, dB. */
@@ -105,6 +105,7 @@ type Track = Item & Followed & {
   /** Where it last held still, for how many updates in all, and for how many it's been elsewhere. */
   place: number | null;
   held: number;
+  returned: boolean;
   away: number;
   /** Updates since it ended. It's kept for a while for its place: if its tone comes back, so does it. */
   asleep: number;
@@ -186,9 +187,10 @@ export class EntryMemory {
     const of = new Map(rest.map((item, i) => [item, awake[from[i]]]));
     const returned = items.filter((_, i) => back[i]).map((i) => i.hz);
     const next: Track[] = [];
+    for (const t of back) if (t && (t.asleep || t.missed > 1)) t.returned = true;
     items.forEach((item, i) => {
       const fund = i < funds.length;
-      const t: Track = back[i] ?? of.get(item) ?? { ...item, id: this.nextId++, step: 1, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, gone: 0, recent: [], recentDb: [], place: null, held: 0, away: 0, asleep: 0 };
+      const t: Track = back[i] ?? of.get(item) ?? { ...item, id: this.nextId++, step: 1, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, gone: 0, recent: [], recentDb: [], place: null, held: 0, returned: false, away: 0, asleep: 0 };
       left.delete(t);
       const step = t.missed ? 1 : item.hz / t.hz;
       const lost = item.db === null;
@@ -248,7 +250,7 @@ export class EntryMemory {
       const same = all.filter((o) => o !== t && o.place && (o.asleep || o.missed > 1) && octaves(o.place, t.place!) < PLACE_OCTAVES);
       if (!same.length) continue;
       const o = same.reduce((a, b) => (b.held > a.held ? b : a));
-      Object.assign(t, { id: o.id, held: t.held + o.held });
+      Object.assign(t, { id: o.id, held: t.held + o.held, returned: true });
       for (const s of same) all.splice(all.indexOf(s), 1);
     }
     this.tracks = all;
@@ -272,14 +274,14 @@ export class EntryMemory {
     if (steadyFor(t.recent, PLACE_SEMITONES) < PLACE_ON || t.hz > PLACE_MAX_HZ) {
       if (t.away > AWAY_MAX && t.place) {
         const old = asleep(t);
-        Object.assign(t, { id: this.nextId++, place: null, held: 0 });
+        Object.assign(t, { id: this.nextId++, place: null, held: 0, returned: false });
         return [t, ...old];
       }
       return [t];
     }
     const old = asleep(t);
     if (old.length) t.id = this.nextId++;
-    Object.assign(t, { place: at, held: PLACE_ON, away: 0 });
+    Object.assign(t, { place: at, held: PLACE_ON, returned: false, away: 0 });
     return [t, ...old];
   }
 
@@ -315,7 +317,7 @@ export class EntryMemory {
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        const now = { id: t.id, placed: t.place !== null, hz: t.hz, calmHz: t.place ?? 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: Math.min(STEADY_MAX, Math.max(steadyFor(t.recent), t.held)) };
+        const now = { id: t.id, returned: t.returned, hz: t.hz, calmHz: t.place ?? 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: Math.min(STEADY_MAX, Math.max(steadyFor(t.recent), t.held)) };
         if (!t.isFund && t.isLost) return { ...now, db: null, calmDb: null, role: "missing", n: 1 };
         const level = { db: t.db, calmDb: t.recentDb.length ? calm(t.recentDb) : t.db };
         return t.isFund ? { ...now, ...level, role: "fundamental", n: 1 } : { ...now, ...level, role: "harmonic", n: t.n };
@@ -334,6 +336,8 @@ export type TrackedPeak = PeakEntry & { lastSeen: number };
 /** How close (octaves) an entry must be to a tracked one's last frequency to be the same peak,
  *  still there. Loose enough for a glide or vibrato between two ticks. */
 const TRACK_MATCH_OCTAVES = 0.125;
+/** One held beside another within this is dropped: it's the same one, found anew. */
+const HELD_APART = 1 / 12;
 /** How long a tracked peak outlives its last match: long enough to bridge an ordinary flicker at a
  *  detection threshold, short enough that a peak genuinely gone stops being reported promptly. In
  *  the neighbourhood of cageq-monitor's `PEAK_HOLD` (350 ms), for a consistent feel. */
@@ -348,8 +352,9 @@ export const TRACK_HOLD_MS = 400;
  * a chip, so the row reads like the axis above it (tried pinned first: harder to follow).
  *
  * When there's more than fits, fundamentals stay before harmonics and, among each, live ones
- * before held ones, so a new note isn't kept out by the harmonics of the last. A low one that has its
- * place counts as live for that: between two kicks it's only pausing. */
+ * before held ones, so a new note isn't kept out by the harmonics of the last. Of the low ones that
+ * come back, the last to pause counts as live: that's the kick, or the bass note, between two of the
+ * other. Not all of them: they kept the notes that were sounding out of a fast metal song's row. */
 export function trackPeaks(tracked: readonly TrackedPeak[], entries: readonly PeakEntry[], now: number): TrackedPeak[] {
   const free = [...entries];
   const known = new Set(tracked.map((t) => t.id));
@@ -366,10 +371,11 @@ export function trackPeaks(tracked: readonly TrackedPeak[], entries: readonly Pe
       }
     });
     if (best >= 0) next.push({ ...free.splice(best, 1)[0], lastSeen: now });
-    else if (now - t.lastSeen <= TRACK_HOLD_MS) next.push(t);
+    else if (now - t.lastSeen <= TRACK_HOLD_MS && !entries.some((e) => octaves(e.calmHz, t.calmHz) < HELD_APART)) next.push(t);
   }
   for (const e of free) next.push({ ...e, lastSeen: now });
-  const rank = (t: TrackedPeak) => (t.role === "harmonic" ? 2 : 0) + (t.lastSeen === now || t.placed ? 0 : 1);
+  const pausing = next.filter((t) => t.lastSeen !== now && t.returned).sort((a, b) => b.lastSeen - a.lastSeen)[0];
+  const rank = (t: TrackedPeak) => (t.role === "harmonic" ? 2 : 0) + (t.lastSeen === now || t === pausing ? 0 : 1);
   return next
     .sort((a, b) => rank(a) - rank(b) || (b.db ?? 0) - (a.db ?? 0))
     .slice(0, PEAK_COUNT)
