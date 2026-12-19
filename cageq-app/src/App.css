@@ -875,8 +875,8 @@ select:disabled {
 /* Numeric peak readout: level + frequency of each cross marked on the tube above (up to
    PEAK_COUNT). The trail's own long afterglow already shows *where* the spectrum has recently been
    at a glance; this is the exact numbers for it, which glow and persistence can't render precisely.
-   A fixed grid, ONE EXPLICIT COLUMN PER PEAK INDEX (`repeat(5, 7.75rem)` — 5 == PEAK_COUNT,
-   7.75rem == .ss-peak-hz + .ss-peak-note + .ss-peak-db below and the two gaps; keep them in sync if
+   A fixed grid, ONE EXPLICIT COLUMN PER PEAK INDEX (`repeat(5, 8rem)` — 5 == PEAK_COUNT,
+   8rem == .ss-peak-hz + .ss-peak-db + .ss-peak-nth below and what's between them; keep them in sync if
    any changes) — not `justify-content: center` on a flex row, which was tried first and made things
    worse, not better: even with every chip's own width pinned down (`.ss-peak-hz`/`.ss-peak-db`
    below), CENTERING THE GROUP means the group's total on-screen position still depends on how much
@@ -887,8 +887,8 @@ select:disabled {
    sibling of `.vs-screen` inside `.spectrumscope-wrap` any more — see that rule's own doc. */
 .ss-readout {
   display: grid;
-  grid-template-columns: repeat(5, 7.75rem);
-  column-gap: 0.8rem;
+  grid-template-columns: repeat(5, 8rem);
+  column-gap: 0.48rem;
   /* Only as wide as the tube: the host runs on under the meter, whose own numbers hang down into it.
      `.meter-col`'s width and `.chart-row`'s gap. */
   margin-right: calc(104px + 0.6rem);
@@ -930,19 +930,19 @@ select:disabled {
   white-space: nowrap;
   text-align: right;
 }
-/* The note, or which harmonic it is ("×64"). "A♯10" (above 16 kHz) is the one string a little too
-   long: it runs into the gap rather than being cut. */
-.ss-peak-note {
-  display: inline-block;
-  width: 1.4rem;
-  white-space: nowrap;
-}
 .ss-peak-db {
   display: inline-block;
   width: 2.85rem;
+  margin-left: 0.25rem;
   overflow: hidden;
   white-space: nowrap;
   text-align: right;
+}
+/* Which harmonic it is ("×64"); empty for a fundamental. */
+.ss-peak-nth {
+  display: inline-block;
+  width: 1.4rem;
+  white-space: nowrap;
 }
 
 /* Where the tube is too narrow for the row (42rem, plus the meter's 104px + 0.6rem): the level goes
@@ -950,6 +950,7 @@ select:disabled {
 @container legend (max-width: 49.15rem) {
   .ss-readout {
     grid-template-columns: repeat(5, 4.65rem);
+    column-gap: 0.8rem;
     line-height: 1.25;
   }
   .ss-peak {
@@ -957,6 +958,7 @@ select:disabled {
   }
   .ss-peak-db {
     width: 3rem;
+    margin-left: 0;
   }
 }
 

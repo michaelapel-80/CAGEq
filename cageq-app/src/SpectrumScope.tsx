@@ -4,8 +4,9 @@ import { frameClock } from "./frameClock";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { findSeries, markOnCurve } from "./harmonicSeries";
+import { NoteLabels } from "./noteLabels";
 import { PeakPersistence } from "./peakPersist";
-import { EntryMemory, noteName, PEAK_COUNT, trackPeaks, type PeakEntry, type TrackedPeak } from "./peakReadout";
+import { EntryMemory, PEAK_COUNT, trackPeaks, type PeakEntry, type TrackedPeak } from "./peakReadout";
 import { listen, emit } from "@tauri-apps/api/event";
 import { composedCurveDb, type FadingCurve, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
 import { fcHue } from "./fcColor";
@@ -245,6 +246,9 @@ const PEAK_MARK_COLOR = "rgba(230,162,60,0.9)";
 // A harmonic's cross: the same colour, fainter and smaller, so the fundamentals lead.
 const HARMONIC_MARK_COLOR = "rgba(230,162,60,0.7)";
 const HARMONIC_MARK_SCALE = 0.75;
+// The note names' size and least distance, of the tube's height: a minor third's fit side by side.
+const NOTE_LABEL_SIZE = 0.05;
+const NOTE_LABEL_GAP = 0.012;
 // Plain cool white, not the peak amber — the hover cursor is a *reading tool*, not a detected
 // feature, so it deliberately doesn't compete visually with a genuine peak cross.
 const CURSOR_LINE_COLOR = "rgba(230,240,255,0.55)";
@@ -334,12 +338,12 @@ export function SpectrumScope({
   // Text for up to PEAK_COUNT readout chips, written imperatively (see the trail effect) — driving
   // this off React state from a 60 fps stream once re-rendered the entire App tree per arrival.
   // Split into fixed-width fields (frequency, note, level) per chip, each written independently —
-  // see `.ss-peak-hz`/`-note`/`-db` in App.css for why: a single free-width text node reflows (and
+  // see `.ss-peak-hz`/`-db`/`-nth` in App.css for why: a single free-width text node reflows (and
   // visibly shifts every OTHER chip alongside it) whenever a peak's digit count changes, e.g.
   // "60 Hz" growing to "8.2 kHz" as a note bends upward.
   const peakSlotRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const peakHzRefs = useRef<(HTMLSpanElement | null)[]>([]);
-  const peakNoteRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const peakNthRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const peakDbRefs = useRef<(HTMLSpanElement | null)[]>([]);
   // The latest received spectrum event — the trail effect below draws it straight, no temporal
   // interpolation toward a previous one (see the component doc comment for why: this used to blend
@@ -512,6 +516,7 @@ export function SpectrumScope({
     // (peakPersist.ts, harmonicSeries.ts, peakReadout.ts), and the spectrum it came from.
     const persist = new PeakPersistence();
     const entries = new EntryMemory();
+    const noteLabels = new NoteLabels();
     let picked: PeakEntry[] = [];
     let pickedFrom: SpectrumData | null = null;
     // The peak readout's DOM writes, throttled independently of the (unthrottled) crosses below —
@@ -532,13 +537,14 @@ export function SpectrumScope({
     // whenever the effect itself re-runs.
     let tracked: TrackedPeak[] = [];
     const writeSlot = (j: number, e: PeakEntry | undefined) => {
-      const [slot, hz, note, db] = [peakSlotRefs, peakHzRefs, peakNoteRefs, peakDbRefs].map((r) => r.current[j]);
-      if (!slot || !hz || !note || !db) return;
+      const [slot, hz, db, nth] = [peakSlotRefs, peakHzRefs, peakDbRefs, peakNthRefs].map((r) => r.current[j]);
+      if (!slot || !hz || !db || !nth) return;
       // One decimal less where the brackets or a third digit would make it too long for its field.
       const missingHz = (f: number) => (f < 1000 ? fmtReadoutHz(f) : `${(f / 1000).toFixed(f < 10000 ? 1 : 0)} kHz`);
       hz.textContent = !e ? PEAK_PLACEHOLDER_HZ : e.role === "missing" ? `(${missingHz(e.hz)})` : fmtReadoutHz(e.hz);
-      note.textContent = !e ? "" : e.role === "harmonic" ? `×${e.n}` : noteName(e.hz);
       db.textContent = !e ? PEAK_PLACEHOLDER_DB : e.db === null ? "" : `${e.db.toFixed(e.db > -99.95 ? 1 : 0)} dB`;
+      // A fundamental's note is above its cross (noteLabels.ts).
+      nth.textContent = e?.role === "harmonic" ? `×${e.n}` : "";
       // Same Fc→hue mapping ToneGrid's Fc readout uses, at the same full strength — a peak's
       // frequency reads as the same colour here as a band tuned to it would there.
       slot.style.color = e ? fcHue(e.hz) : "";
@@ -795,6 +801,24 @@ export function SpectrumScope({
           markCtx.stroke();
         }
 
+        // The fundamentals' note names, in one line along the top (noteLabels.ts). In the readout
+        // row's colours, so a name and its chip are seen to belong together; outlined, as the trace
+        // can reach up there.
+        noteLabels.update(peaks, now);
+        markCtx.font = `600 ${Math.round(H * NOTE_LABEL_SIZE)}px system-ui, sans-serif`;
+        markCtx.textAlign = "center";
+        markCtx.textBaseline = "top";
+        markCtx.lineJoin = "round";
+        markCtx.lineWidth = H * 0.012;
+        markCtx.strokeStyle = "rgba(0,0,0,0.7)";
+        for (const l of noteLabels.layout(now, W, H * NOTE_LABEL_GAP, (hz) => hzToFrac(hz) * W, (s) => markCtx.measureText(s).width)) {
+          markCtx.globalAlpha = l.alpha;
+          markCtx.strokeText(l.text, l.x, plotTop + H * 0.01);
+          markCtx.fillStyle = fcHue(l.hz);
+          markCtx.fillText(l.text, l.x, plotTop + H * 0.01);
+        }
+        markCtx.globalAlpha = 1;
+
         // The readout row's text, throttled independently of the (unthrottled) crosses above — see
         // `lastReadout`'s own comment. `trackPeaks` gives each peak identity across ticks (see its
         // own doc) instead of the old direct `peaks[j]` indexing, so a peak flickering near a
@@ -818,6 +842,7 @@ export function SpectrumScope({
         tracked = [];
         persist.reset();
         entries.reset();
+        noteLabels.reset();
         for (let j = 0; j < PEAK_COUNT; j++) writeSlot(j, undefined);
       }
 
@@ -1170,15 +1195,15 @@ export function SpectrumScope({
             />
             <span
               ref={(el) => {
-                peakNoteRefs.current[j] = el;
-              }}
-              className="ss-peak-note"
-            />
-            <span
-              ref={(el) => {
                 peakDbRefs.current[j] = el;
               }}
               className="ss-peak-db"
+            />
+            <span
+              ref={(el) => {
+                peakNthRefs.current[j] = el;
+              }}
+              className="ss-peak-nth"
             />
           </span>
         ))}

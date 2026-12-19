@@ -15,6 +15,8 @@ export type PeakEntry = {
   role: Role;
   /** Which harmonic it is (1 for a fundamental). */
   n: number;
+  /** Found in this update, not just kept from an earlier one. */
+  live: boolean;
 };
 
 /** A series this far under the strongest isn't listed, dB. */
@@ -54,6 +56,7 @@ type Track = Item & {
   isHarm: boolean;
   isLost: boolean;
   shown: boolean;
+  live: boolean;
 };
 
 const apart = (hz: number, from: readonly { hz: number }[]) => from.every((e) => Math.abs(Math.log2(e.hz / hz)) >= MIN_SPACING);
@@ -90,9 +93,11 @@ export class EntryMemory {
     };
     const next: Track[] = [];
     const feed = (item: Item, fund: boolean) => {
-      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false };
+      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, live: true };
       const lost = item.db === null;
-      Object.assign(t, item, { db: item.db ?? t.db }); // a lost one keeps its last level
+      // A lost one keeps its last level, and one shown as a harmonic still its number while it's
+      // found to be a fundamental.
+      Object.assign(t, item, { db: item.db ?? t.db, n: fund ? t.n : item.n, live: true });
       t.fund = fund && !lost ? Math.min(ROLE_MAX, t.fund + 1) : Math.max(0, t.fund - 1);
       t.harm = fund ? Math.max(0, t.harm - 1) : Math.min(ROLE_MAX, t.harm + 1);
       // Not straight to 0: if its peak comes back, the one role lasts till the other is there.
@@ -112,6 +117,7 @@ export class EntryMemory {
         t.harm = Math.max(0, t.harm - 1);
       }
       t.lost = Math.max(0, t.lost - 2);
+      t.live = there !== undefined;
       next.push(t);
     }
     for (const t of next) {
@@ -143,8 +149,8 @@ export class EntryMemory {
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        if (t.isFund) return { hz: t.hz, db: t.db, role: "fundamental", n: 1 };
-        return t.isLost ? { hz: t.hz, db: null, role: "missing", n: 1 } : { hz: t.hz, db: t.db, role: "harmonic", n: t.n };
+        if (t.isFund) return { hz: t.hz, db: t.db, role: "fundamental", n: 1, live: t.live };
+        return t.isLost ? { hz: t.hz, db: null, role: "missing", n: 1, live: t.live } : { hz: t.hz, db: t.db, role: "harmonic", n: t.n, live: t.live };
       })
       .sort((a, b) => a.hz - b.hz);
   }
@@ -201,9 +207,13 @@ export function trackPeaks(tracked: readonly TrackedPeak[], entries: readonly Pe
 
 const NOTES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
 
-/** The nearest note, equal-tempered at A4 = 440 Hz: "A2", "F♯4". International names (B, not the
+/** The pitch in semitones, equal-tempered at A4 = 440 Hz = 69 (MIDI's numbering), and back. */
+export const noteNumber = (hz: number) => 69 + 12 * Math.log2(hz / 440);
+export const noteHz = (note: number) => 440 * 2 ** ((note - 69) / 12);
+
+/** The nearest note: "A2", "F♯4". International names (B, not the
  *  German H), as music software shows them. */
 export function noteName(hz: number): string {
-  const m = Math.round(69 + 12 * Math.log2(hz / 440));
+  const m = Math.round(noteNumber(hz));
   return `${NOTES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 1}`;
 }

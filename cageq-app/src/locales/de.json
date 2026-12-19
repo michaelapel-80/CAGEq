@@ -155,7 +155,7 @@
     "presetSaved": "Gespeichert",
     "presetSavedHint": "Der eigene gespeicherte Standard (siehe „Als Standard speichern“ unten) — ohne Neuladen der Ansicht wiederherstellen",
     "peak": "Peak",
-    "peakReadout": "Die stärksten Grundtöne mit ihrer Note. ×3: ein Oberton (hier der 3. Teilton) eines davon. In Klammern: ein Grundton, der selbst fehlt, aus seinen Obertönen erschlossen",
+    "peakReadout": "Die stärksten Grundtöne; ihre Noten stehen oben im Spektrum. ×3: ein Oberton (hier der 3. Teilton) eines davon. In Klammern: ein Grundton, der selbst fehlt, aus seinen Obertönen erschlossen",
     "glow": "Glühen",
     "glowHint": "Helligkeit der Spur bei voller (langsam bewegter) Intensität — schneller bewegte Abschnitte dunkeln von hier aus ab",
     "glowLine": "Glühen Linie",

@@ -155,7 +155,7 @@
     "presetSaved": "Saved",
     "presetSavedHint": "Your own saved default (see \"Save as default\" below) — load it back without reloading the view",
     "peak": "Peak",
-    "peakReadout": "The strongest fundamentals with their notes. ×3: a harmonic (here the 3rd) of one of them. In brackets: a fundamental that is missing itself, worked out from its harmonics",
+    "peakReadout": "The strongest fundamentals; their notes are at the top of the spectrum. ×3: a harmonic (here the 3rd) of one of them. In brackets: a fundamental that is missing itself, worked out from its harmonics",
     "glow": "Glow",
     "glowHint": "Trace brightness at full (slow-moving) intensity — faster-moving segments dim from here",
     "glowLine": "Line glow",
