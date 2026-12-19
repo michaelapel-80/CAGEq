@@ -6,6 +6,9 @@
 // "found": share of the sounding fundamentals listed, over all updates. "false": listed ones that
 // aren't sounding, per update; one listed twice counts as one too many.
 import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+// The sources import each other without an extension, for the bundler.
+registerHooks({ resolve: (s, c, next) => next(/^\.\/\w+$/.test(s) ? `${s}.ts` : s, c) });
 const root = process.argv[2], only = process.argv[3], src = process.env.FINDER_SRC ?? new URL("../../src/", import.meta.url).href;
 const { PeakPersistence } = await import(src + "peakPersist.ts");
 const { findSeries, markOnCurve } = await import(src + "harmonicSeries.ts");

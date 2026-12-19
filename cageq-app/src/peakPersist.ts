@@ -22,13 +22,54 @@ export const PERSIST_UPDATES = 2;
  *  (prominence, the range gate) can drop out for one update without anything having changed, and
  *  having to earn its place again would make its cross blink for ~130 ms. */
 export const PERSIST_MISS_GRACE = 2;
-/** How far a candidate may be from a track's last frequency and still continue it: 1/24 octave, but
- *  at least `PERSIST_MATCH_MIN_HZ`, as a kick's pitch falls by several Hz between updates (with 3 Hz
- *  here, a pop song's kick went unmarked half the time) and a low peak's refined frequency wanders. */
-export const PERSIST_MATCH_OCTAVES = 1 / 24;
-export const PERSIST_MATCH_MIN_HZ = 8;
+/** How far a peak may move from one update to the next and still be the same one: 1/24 octave, but at
+ *  least some Hz, as a kick's pitch falls by several Hz between updates (with 3 Hz here, a pop song's
+ *  kick went unmarked half the time) and a low peak's refined frequency wanders. */
+export const SAME_OCTAVES = 1 / 24;
+const SAME_MIN_HZ = 8;
+/** The same for a strong one that nothing else continues: a narrow band of noise (the tunable tone's is a
+ *  semitone wide) is a few spikes, and which is the highest changes with every update. Each jump made a
+ *  new peak, with the old one's mark frozen beside it till it ran out. */
+const SAME_STRONG_OCTAVES = 1 / 10;
+/** A peak this far under the loudest, dB, isn't strong. */
+export const WEAK_DB = 15;
 
-type Track = { hz: number; seen: number; missed: number };
+/** A peak followed from update to update: where it was last, and how far it moved to get there, as a
+ *  ratio (1 when not known). */
+export type Followed = { hz: number; step: number };
+
+/**
+ * Which of `tracks` each of `peaks` continues (its index, or -1), each track at most once; the peaks
+ * first in the list choose first. The nearest one close by, or else, for a strong peak, the nearest
+ * within reach of one that jumps, or that keeps on moving at its pace: a sweep over the whole range in
+ * 8 s is too fast for the first from about 200 Hz up, and was lost there.
+ */
+export function follow(tracks: readonly Followed[], peaks: readonly { hz: number; strong: boolean }[]): number[] {
+  const free = tracks.map(() => true);
+  const out = peaks.map(() => -1);
+  const pass = (i: number, at: (t: Followed) => number, octaves: number) => {
+    const { hz } = peaks[i];
+    let dist = Math.max(hz * (2 ** octaves - 1), SAME_MIN_HZ);
+    let best = -1;
+    tracks.forEach((t, k) => {
+      const d = Math.abs(at(t) - hz);
+      if (free[k] && d <= dist) {
+        best = k;
+        dist = d;
+      }
+    });
+    if (best >= 0) free[best] = false;
+    out[i] = best;
+  };
+  peaks.forEach((_, i) => pass(i, (t) => t.hz, SAME_OCTAVES));
+  peaks.forEach((p, i) => {
+    if (out[i] < 0 && p.strong) pass(i, (t) => t.hz * t.step, SAME_OCTAVES);
+    if (out[i] < 0 && p.strong) pass(i, (t) => t.hz, SAME_STRONG_OCTAVES);
+  });
+  return out;
+}
+
+type Track = Followed & { seen: number; missed: number };
 
 export class PeakPersistence {
   private tracks: Track[] = [];
@@ -40,26 +81,17 @@ export class PeakPersistence {
     const next: Track[] = [];
     const out: Peak[] = [];
     // Loudest first, as given, so the louder of two candidates near one track continues it.
-    for (const c of candidates) {
-      const tol = Math.max(c.hz * (2 ** PERSIST_MATCH_OCTAVES - 1), PERSIST_MATCH_MIN_HZ);
-      let best = -1;
-      let bestDist = tol;
-      for (let k = 0; k < this.tracks.length; k++) {
-        if (claimed[k]) continue;
-        const d = Math.abs(this.tracks[k].hz - c.hz);
-        if (d <= bestDist) {
-          best = k;
-          bestDist = d;
-        }
-      }
-      const seen = best >= 0 ? this.tracks[best].seen + 1 : 1;
-      if (best >= 0) claimed[best] = true;
-      next.push({ hz: c.hz, seen, missed: 0 });
+    const from = follow(this.tracks, candidates.map((c) => ({ hz: c.hz, strong: c.db > candidates[0].db - WEAK_DB })));
+    candidates.forEach((c, i) => {
+      const t = from[i] >= 0 ? this.tracks[from[i]] : null;
+      if (t) claimed[from[i]] = true;
+      const seen = (t?.seen ?? 0) + 1;
+      next.push({ hz: c.hz, step: t && !t.missed ? c.hz / t.hz : 1, seen, missed: 0 });
       if (seen >= PERSIST_UPDATES) out.push(c);
-    }
+    });
     for (let k = 0; k < this.tracks.length; k++) {
       const t = this.tracks[k];
-      if (!claimed[k] && t.missed < PERSIST_MISS_GRACE) next.push({ hz: t.hz, seen: t.seen, missed: t.missed + 1 });
+      if (!claimed[k] && t.missed < PERSIST_MISS_GRACE) next.push({ ...t, step: 1, missed: t.missed + 1 });
     }
     this.tracks = next;
     return out;
