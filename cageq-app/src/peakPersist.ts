@@ -69,10 +69,17 @@ export function follow(tracks: readonly Followed[], peaks: readonly { hz: number
   return out;
 }
 
+/** How far from a tone's place one counts as the same tone come back, octaves, and how long that's
+ *  remembered, updates (about 1 s). */
+export const PLACE_OCTAVES = 1 / 18;
+export const PLACE_UPDATES = 24;
+
 type Track = Followed & { seen: number; missed: number };
 
 export class PeakPersistence {
   private tracks: Track[] = [];
+  /** Where a peak has lasted lately: one coming back there needn't wait. */
+  private places: { hz: number; age: number }[] = [];
 
   /** Feed one update's candidates; returns those that have now been found in `PERSIST_UPDATES`
    *  updates, in the order given. */
@@ -87,12 +94,15 @@ export class PeakPersistence {
       if (t) claimed[from[i]] = true;
       const seen = (t?.seen ?? 0) + 1;
       next.push({ hz: c.hz, step: t && !t.missed ? c.hz / t.hz : 1, seen, missed: 0 });
-      if (seen >= PERSIST_UPDATES) out.push(c);
+      const known = (p: { hz: number }) => Math.abs(Math.log2(p.hz / c.hz)) < PLACE_OCTAVES;
+      if (seen >= PERSIST_UPDATES || (c.db > candidates[0].db - WEAK_DB && this.places.some(known))) out.push(c);
+      if (seen > PERSIST_UPDATES) this.places = [...this.places.filter((p) => !known(p)), { hz: c.hz, age: 0 }];
     });
     for (let k = 0; k < this.tracks.length; k++) {
       const t = this.tracks[k];
       if (!claimed[k] && t.missed < PERSIST_MISS_GRACE) next.push({ ...t, step: 1, missed: t.missed + 1 });
     }
+    this.places = this.places.filter((p) => ++p.age <= PLACE_UPDATES);
     this.tracks = next;
     return out;
   }
@@ -100,5 +110,6 @@ export class PeakPersistence {
   /** Forget everything (signal lost). */
   reset(): void {
     this.tracks = [];
+    this.places = [];
   }
 }

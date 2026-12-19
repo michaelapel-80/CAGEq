@@ -1,9 +1,9 @@
 /**
  * What the spectrum's peak marks and readout show of the harmonic series found (harmonicSeries.ts):
- * the fundamentals first, then, while there's room, their loudest harmonics.
+ * the fundamentals, and their harmonics that are louder than the next of those, or while there's room.
  */
 import type { CurvePeak, Series } from "./harmonicSeries";
-import { follow, SAME_OCTAVES, WEAK_DB, type Followed } from "./peakPersist";
+import { follow, PLACE_OCTAVES, PLACE_UPDATES, SAME_OCTAVES, WEAK_DB, type Followed } from "./peakPersist";
 
 /** Marks and readout places. */
 export const PEAK_COUNT = 5;
@@ -27,6 +27,8 @@ export type PeakEntry = {
   live: boolean;
   /** For how many updates (42.7 ms each) its pitch has held still, at most STEADY_MAX. */
   steady: number;
+  /** It has a place that's remembered (`PLACE_ON`). */
+  placed: boolean;
 };
 
 /** A series this far under the strongest isn't listed, dB. */
@@ -40,6 +42,10 @@ const MIN_SPACING = 1 / 8;
  *  pulse train's), so that a steady tone always lists its loudest. */
 const KEEP_DB = 10;
 const KEEP_HARMONIC_DB = 1;
+/** How much louder than a fundamental a harmonic must be to go before it, dB. Not never: one may well
+ *  be a second note, an octave above the bass, and went unmarked beside faint humps that were
+ *  fundamentals. */
+const HARMONIC_BEHIND_DB = 6;
 /** Updates (42.7 ms each, see peakPersist.ts) a peak must have been a fundamental, or a harmonic, to
  *  be shown as one, and the most it can save up: how long it's still shown once it no longer is. On
  *  top of the one update before it counts as a peak at all, so a blip of two never shows. */
@@ -65,6 +71,17 @@ export const STEADY_MAX = 12;
  *  peak, and there were two crosses on one hump (6% of the time in a pop song). The note is almost
  *  always over by then, and if it isn't, it's shown again once it's found. */
 const MERGED_BINS = 3.5;
+/** Low down, where each tone has its place: while one is off it for at most AWAY_MAX updates, it still
+ *  reads as that, and when it's gone, its place is remembered for PLACE_UPDATES. A kick and a bass line
+ *  taking turns every 0.2 s were one track sliding to and fro, read as a tone halfway between the two
+ *  (54 Hz for 50 and 57). It takes PLACE_ON updates within PLACE_SEMITONES to get one, as a kick's
+ *  pitch holds no longer. Higher up, the window is short enough to tell a melody's notes apart. */
+const PLACE_ON = 2;
+const PLACE_SEMITONES = 0.35;
+const AWAY_MAX = 3;
+const PLACE_MAX_HZ = 130;
+/** How near to a tone come back one still on its way there may be, octaves. */
+const ABSORB_OCTAVES = 1 / 10;
 
 type Item = { hz: number; db: number | null; total: number; n: number };
 type Track = Item & Followed & {
@@ -85,15 +102,29 @@ type Track = Item & Followed & {
   /** Its frequency, and level, in the last STEADY_MAX updates it was found in. */
   recent: number[];
   recentDb: number[];
+  /** Where it last held still, for how many updates in all, and for how many it's been elsewhere. */
+  place: number | null;
+  held: number;
+  away: number;
+  /** Updates since it ended. It's kept for a while for its place: if its tone comes back, so does it. */
+  asleep: number;
 };
 
-const steadyFor = (recent: readonly number[]) => {
+const octaves = (a: number, b: number) => Math.abs(Math.log2(a / b));
+
+/** What's left of a track that has ended: if it had a place, that. */
+const asleep = (t: Track): Track[] =>
+  t.place === null
+    ? []
+    : [{ ...t, hz: t.place, step: 1, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: t.missed + 2, away: 0, asleep: 1 }];
+
+const steadyFor = (recent: readonly number[], semitones = STEADY_SEMITONES) => {
   let low = Infinity;
   let high = 0;
   for (let i = recent.length - 1; i >= 0; i--) {
     low = Math.min(low, recent[i]);
     high = Math.max(high, recent[i]);
-    if (12 * Math.log2(high / low) > STEADY_SEMITONES) return recent.length - 1 - i;
+    if (12 * Math.log2(high / low) > semitones) return recent.length - 1 - i;
   }
   return recent.length;
 };
@@ -121,6 +152,7 @@ const apart = (hz: number, from: readonly { hz: number }[]) => from.every((e) =>
 export class EntryMemory {
   private tracks: Track[] = [];
   private nextId = 0;
+  private before: number[] = [];
 
   /** Feed one update's series (strongest first), the peaks they were made of, and the window's
    *  resolution as `findSeries` takes it; returns the entries to show, ascending by frequency. */
@@ -133,12 +165,30 @@ export class EntryMemory {
     for (const h of harms) if (!items.some((t) => Math.abs(t.hz / h.hz - 1) < 0.01)) items.push(h);
     const loudest = Math.max(...funds.map((f) => f.db ?? -Infinity));
 
-    const from = follow(this.tracks, items.map((i) => ({ hz: i.hz, strong: (i.db ?? -Infinity) > loudest - WEAK_DB })));
+    const strong = (i: Item) => (i.db ?? -Infinity) > loudest - WEAK_DB;
+    // A missing fundamental has no level of its own to go by.
+    const sure = (i: Item) => i.db === null || strong(i);
     const left = new Set(this.tracks);
+    // Not for one just passing by: a kick's pitch falls through the note before it.
+    const gone = (t: Track) => t.place !== null && t.missed > 1;
+    const stayed = (place: number) => this.before.some((hz) => octaves(hz, place) < PLACE_OCTAVES);
+    // First those back at a place they had, whatever is moving towards it now.
+    const back = items.map((item) => {
+      let best: Track | null = null;
+      if (sure(item)) for (const t of left) if (t.place && octaves(t.place, item.hz) < PLACE_OCTAVES && (!gone(t) || stayed(t.place)) && (!best || octaves(t.place, item.hz) < octaves(best.place!, item.hz))) best = t;
+      if (best) left.delete(best);
+      return best;
+    });
+    const awake = [...left].filter((t) => !t.asleep && !gone(t));
+    this.before = items.filter(sure).map((i) => i.hz);
+    const rest = items.filter((_, i) => !back[i]);
+    const from = follow(awake, rest.map((i) => ({ hz: i.hz, strong: strong(i) })));
+    const of = new Map(rest.map((item, i) => [item, awake[from[i]]]));
+    const returned = items.filter((_, i) => back[i]).map((i) => i.hz);
     const next: Track[] = [];
     items.forEach((item, i) => {
       const fund = i < funds.length;
-      const t: Track = this.tracks[from[i]] ?? { ...item, id: this.nextId++, step: 1, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, gone: 0, recent: [], recentDb: [] };
+      const t: Track = back[i] ?? of.get(item) ?? { ...item, id: this.nextId++, step: 1, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, gone: 0, recent: [], recentDb: [], place: null, held: 0, away: 0, asleep: 0 };
       left.delete(t);
       const step = t.missed ? 1 : item.hz / t.hz;
       const lost = item.db === null;
@@ -149,11 +199,25 @@ export class EntryMemory {
       t.harm = fund ? Math.max(0, t.harm - 1) : Math.min(ROLE_MAX, t.harm + 1);
       // Not straight to 0: if its peak comes back, the one role lasts till the other is there.
       t.lost = lost ? Math.min(MISSING_ON, t.lost + 1) : Math.max(0, t.lost - 2);
+      if (t.asleep) {
+        t.asleep = 0;
+        if (fund) t.fund = ROLE_ON;
+        else t.harm = ROLE_ON;
+      }
       next.push(t);
     });
     for (const t of left) {
+      if (t.asleep) {
+        if (++t.asleep <= PLACE_UPDATES) next.push(t);
+        continue;
+      }
+      // On its way to where another one is back: that's the same tone, so this one is over.
+      if ((!t.place || t.away > 0) && returned.some((hz) => octaves(hz, t.hz) < ABSORB_OCTAVES)) {
+        next.push(...asleep(t));
+        continue;
+      }
       // In no series this time. Still there on the curve: nothing is known against it.
-      const there = peaks.find((p) => p.onCurve && Math.abs(Math.log2(p.hz / t.hz)) < SAME_OCTAVES);
+      const there = peaks.find((p) => p.onCurve && octaves(p.hz, t.hz) < SAME_OCTAVES);
       t.step = 1;
       if (there) {
         t.hz = there.hz;
@@ -168,6 +232,7 @@ export class EntryMemory {
       next.push(t);
     }
     for (const t of next) {
+      if (t.asleep) continue;
       if (t.missed === 0) {
         t.recent = [...t.recent, t.hz].slice(-STEADY_MAX);
         if (t.db !== null) t.recentDb = [...t.recentDb, t.db].slice(-STEADY_MAX);
@@ -176,8 +241,46 @@ export class EntryMemory {
       t.isHarm = t.harm >= ROLE_ON || (t.isHarm && t.harm > 0);
       t.isLost = t.lost >= MISSING_ON || (t.isLost && t.lost > 0);
     }
-    this.tracks = next.filter((t) => t.fund > 0 || t.harm > 0 || t.lost > 0);
+    const all = next.flatMap((t) => this.placed(t));
+    // Settled where another one had its place: it's that one.
+    for (const t of all) {
+      if (t.asleep || t.missed || !t.place || t.away) continue;
+      const same = all.filter((o) => o !== t && o.place && (o.asleep || o.missed > 1) && octaves(o.place, t.place!) < PLACE_OCTAVES);
+      if (!same.length) continue;
+      const o = same.reduce((a, b) => (b.held > a.held ? b : a));
+      Object.assign(t, { id: o.id, held: t.held + o.held });
+      for (const s of same) all.splice(all.indexOf(s), 1);
+    }
+    this.tracks = all;
     return this.pick(MERGED_BINS * resolutionHz);
+  }
+
+  /** Keep a track's place up to date, and put it to sleep there when it ends. When it has settled
+   *  somewhere else, it's another one, and the one that was here sleeps. */
+  private placed(t: Track): Track[] {
+    if (t.asleep) return [t];
+    if (t.fund <= 0 && t.harm <= 0 && t.lost <= 0) return asleep(t);
+    if (t.missed) return [t];
+    const at = 2 ** calm(t.recent.slice(-PLACE_ON).map(Math.log2));
+    if (t.place && octaves(t.hz, t.place) < PLACE_OCTAVES) {
+      t.away = 0;
+      t.held++;
+      if (steadyFor(t.recent, PLACE_SEMITONES) >= PLACE_ON) t.place = at;
+      return [t];
+    }
+    t.away++;
+    if (steadyFor(t.recent, PLACE_SEMITONES) < PLACE_ON || t.hz > PLACE_MAX_HZ) {
+      if (t.away > AWAY_MAX && t.place) {
+        const old = asleep(t);
+        Object.assign(t, { id: this.nextId++, place: null, held: 0 });
+        return [t, ...old];
+      }
+      return [t];
+    }
+    const old = asleep(t);
+    if (old.length) t.id = this.nextId++;
+    Object.assign(t, { place: at, held: PLACE_ON, away: 0 });
+    return [t, ...old];
   }
 
   private pick(mergedHz: number): PeakEntry[] {
@@ -199,16 +302,20 @@ export class EntryMemory {
     for (const t of funds.sort((a, b) => level(b) + keep(b) - level(a) - keep(a))) {
       if (!weak(t) && t.total + keep(t) > top - SERIES_RANGE_DB && apart(t.hz, alone)) alone.push(t);
     }
-    const listed = alone.sort((a, b) => b.total + keep(b) - a.total - keep(a)).slice(0, PEAK_COUNT);
-    const harms = this.tracks.filter((t) => t.isHarm && !t.isFund && !t.isLost).sort((a, b) => (b.db ?? 0) + keep(b) - (a.db ?? 0) - keep(a));
-    for (const t of harms) {
+    const harms = this.tracks.filter((t) => t.isHarm && !t.isFund && !t.isLost && !weak(t));
+    const ranked = [
+      ...alone.map((t) => ({ t, rank: t.total + keep(t) })),
+      ...harms.map((t) => ({ t, rank: (t.db ?? t.total) + keep(t) - HARMONIC_BEHIND_DB })),
+    ].sort((a, b) => b.rank - a.rank);
+    const listed: Track[] = [];
+    for (const { t } of ranked) {
       if (listed.length >= PEAK_COUNT) break;
-      if (listed.length && !weak(t) && apart(t.hz, listed) && !leftover(t, listed)) listed.push(t);
+      if (apart(t.hz, listed) && (alone.includes(t) || !leftover(t, listed))) listed.push(t);
     }
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        const now = { id: t.id, hz: t.hz, calmHz: 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: steadyFor(t.recent) };
+        const now = { id: t.id, placed: t.place !== null, hz: t.hz, calmHz: t.place ?? 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: Math.min(STEADY_MAX, Math.max(steadyFor(t.recent), t.held)) };
         if (!t.isFund && t.isLost) return { ...now, db: null, calmDb: null, role: "missing", n: 1 };
         const level = { db: t.db, calmDb: t.recentDb.length ? calm(t.recentDb) : t.db };
         return t.isFund ? { ...now, ...level, role: "fundamental", n: 1 } : { ...now, ...level, role: "harmonic", n: t.n };
@@ -241,7 +348,8 @@ export const TRACK_HOLD_MS = 400;
  * a chip, so the row reads like the axis above it (tried pinned first: harder to follow).
  *
  * When there's more than fits, fundamentals stay before harmonics and, among each, live ones
- * before held ones, so a new note isn't kept out by the harmonics of the last. */
+ * before held ones, so a new note isn't kept out by the harmonics of the last. A low one that has its
+ * place counts as live for that: between two kicks it's only pausing. */
 export function trackPeaks(tracked: readonly TrackedPeak[], entries: readonly PeakEntry[], now: number): TrackedPeak[] {
   const free = [...entries];
   const known = new Set(tracked.map((t) => t.id));
@@ -261,11 +369,11 @@ export function trackPeaks(tracked: readonly TrackedPeak[], entries: readonly Pe
     else if (now - t.lastSeen <= TRACK_HOLD_MS) next.push(t);
   }
   for (const e of free) next.push({ ...e, lastSeen: now });
-  const rank = (t: TrackedPeak) => (t.role === "harmonic" ? 2 : 0) + (t.lastSeen === now ? 0 : 1);
+  const rank = (t: TrackedPeak) => (t.role === "harmonic" ? 2 : 0) + (t.lastSeen === now || t.placed ? 0 : 1);
   return next
     .sort((a, b) => rank(a) - rank(b) || (b.db ?? 0) - (a.db ?? 0))
     .slice(0, PEAK_COUNT)
-    .sort((a, b) => a.hz - b.hz);
+    .sort((a, b) => a.calmHz - b.calmHz);
 }
 
 const NOTES = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
