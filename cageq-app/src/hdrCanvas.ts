@@ -1,11 +1,16 @@
-import { useEffect, useState } from "react";
+import type { Phosphor } from "./phosphor";
 
 /**
  * Showing a phosphor's light above the display's white, on an HDR screen. WebGL can hold such
  * values (`Phosphor.setCeiling`) but has no way to show them; a WebGPU canvas has. So the picture
  * stays the phosphor's, and a second canvas over it shows a copy, made on the GPU every frame:
  * ~0.6 ms of CPU time a frame (measured 2026-12-19, WebView2 159, 2055 px square at 240 Hz, no frame
- * missed).
+ * missed). The phosphor's own canvas is emptied once it's copied, and the HDR one is empty while
+ * it's not in use, so both can stay on the page: nothing has to be shown or hidden, which a render
+ * worker couldn't do in step with its drawing.
+ *
+ * Nothing of the page's here: TimeScope's render worker uses it too. Whether the screen is an HDR
+ * one only the page can tell (hdrScreen.ts).
  */
 
 // The little of WebGPU used here; TypeScript's DOM types don't have it yet.
@@ -18,12 +23,12 @@ type GpuContext = { configure(config: object): void; unconfigure(): void; getCur
 type Gpu = { requestAdapter(): Promise<{ requestDevice(): Promise<GpuDevice> } | null> };
 const COPY_DST = 0x02;
 const RENDER_ATTACHMENT = 0x10;
-
-// One device for the window, kept: making one takes far longer than a view switch may.
-let device: Promise<GpuDevice | null> | null = null;
-const lostListeners = new Set<() => void>();
-/** How long after losing the device (a driver reset) the views may ask for a new one, ms. */
+/** How long after losing the device (a driver reset) to ask for a new one, ms. */
 const LOST_RETRY_MS = 1000;
+
+// One device for the page (and one for the worker), kept: making one takes far longer than a view
+// switch may.
+let device: Promise<GpuDevice | null> | null = null;
 
 async function makeDevice(): Promise<GpuDevice | null> {
   try {
@@ -33,7 +38,6 @@ async function makeDevice(): Promise<GpuDevice | null> {
     void made.lost.then((info) => {
       console.warn("[hdrCanvas] lost the WebGPU device:", info.reason, info.message);
       device = null;
-      setTimeout(() => lostListeners.forEach((f) => f()), LOST_RETRY_MS);
     });
     return made;
   } catch (e) {
@@ -42,66 +46,102 @@ async function makeDevice(): Promise<GpuDevice | null> {
   }
 }
 
-export type HdrCanvas = {
-  /** Copy `source` onto the HDR canvas, in the frame `source` was drawn in. */
-  show(source: HTMLCanvasElement): void;
+/** Makes the page's device ahead of time. The first one in the app holds up every window's drawing
+ *  for ~450 ms (measured 2026-12-19: all of it in `requestAdapter`), so the main window asks for it
+ *  at the start, not the first view that needs it. While the page keeps it, others take ~25 ms and
+ *  hold nothing up, a render worker's and a pop-out's too. */
+export function warmUpHdr(): void {
+  void (device ??= makeDevice());
+}
+
+type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
+
+export type HdrOutput = {
+  /** Before the phosphor's `commit`: sets its ceiling, to `peak` (times white) if the frame goes to
+   *  the HDR canvas, to white if not — it's turned off (`want`), isn't ready yet, or can't be had.
+   *  `screen`: whether the screen is an HDR one at all. `backdrop`: the colour behind the canvases,
+   *  0..255; on an HDR screen the phosphor needs it either way, for another view's HDR canvas on the
+   *  page changes how this one's is blended (phosphor.ts's `shown`). */
+  begin(phos: Phosphor, screen: boolean, want: boolean, peak: number, backdrop: readonly [number, number, number]): void;
+  /** After it: moves the picture from the phosphor's canvas, `source`, to the HDR one. */
+  end(source: AnyCanvas): void;
+  /** What a resting loop has to draw again for (restLoop.ts's `inputs`). */
+  state(): unknown;
   dispose(): void;
 };
 
-/** An HDR canvas on `target` (which must have no other context), or null where there's no WebGPU. */
-export async function createHdrCanvas(target: HTMLCanvasElement): Promise<HdrCanvas | null> {
-  const dev = await (device ??= makeDevice());
-  const ctx = dev && (target.getContext("webgpu") as unknown as GpuContext | null);
-  if (!dev || !ctx) return null;
-  try {
-    ctx.configure({
-      device: dev,
-      format: "rgba16float",
-      usage: COPY_DST | RENDER_ATTACHMENT, // both are what a copy from a canvas needs
-      alphaMode: "premultiplied",
-      colorSpace: "srgb",
-      toneMapping: { mode: "extended" }, // values above 1 are brighter than white
+/** HDR output onto `target`, a canvas over the phosphor's with no other context. */
+export function hdrOutput(target: AnyCanvas): HdrOutput {
+  let made: { dev: GpuDevice; ctx: GpuContext } | null = null;
+  let pending = false;
+  let failed = false; // not to be had here: no more tries
+  let retryAt = 0;
+  let disposed = false;
+  let on = false;
+
+  const make = async () => {
+    pending = true;
+    const dev = await (device ??= makeDevice());
+    pending = false;
+    if (disposed) return;
+    const ctx = dev && (target.getContext("webgpu" as "webgl") as unknown as GpuContext | null);
+    if (!dev || !ctx) return void (failed = true);
+    try {
+      ctx.configure({
+        device: dev,
+        format: "rgba16float",
+        usage: COPY_DST | RENDER_ATTACHMENT, // both are what a copy from a canvas needs
+        alphaMode: "premultiplied",
+        colorSpace: "srgb",
+        toneMapping: { mode: "extended" }, // values above 1 are brighter than white
+      });
+    } catch (e) {
+      console.warn("[hdrCanvas] can't configure the canvas", e);
+      return void (failed = true);
+    }
+    const mine = (made = { dev, ctx });
+    void dev.lost.then(() => {
+      if (made === mine) made = null;
+      retryAt = performance.now() + LOST_RETRY_MS;
     });
-  } catch (e) {
-    console.warn("[hdrCanvas] can't configure the canvas", e);
-    return null;
-  }
+  };
+  // An empty frame: a texture not drawn to. (`unconfigure` empties the canvas too, but from a worker
+  // that never reached the page, and the last HDR frame stayed over the normal picture.)
+  const blank = () => void made?.ctx.getCurrentTexture();
+
   return {
-    show(source) {
-      if (source.width === 0 || source.height === 0) return; // mid-layout
+    begin(phos, screen, want, peak, backdrop) {
+      const behind = screen ? backdrop : null;
+      const wasOn = on;
+      on = screen && want && !failed;
+      if (on && !made && !pending && performance.now() >= retryAt) void make();
+      on &&= made !== null;
+      if (phos.setCeiling?.(on ? peak : 1, behind) !== true && on) {
+        failed = true;
+        on = false;
+        phos.setCeiling?.(1, behind);
+      }
+      if (wasOn && !on) blank();
+    },
+    end(source) {
+      if (!on || !made || source.width === 0 || source.height === 0) return; // mid-layout
       if (target.width !== source.width) target.width = source.width;
       if (target.height !== source.height) target.height = source.height;
-      dev.queue.copyExternalImageToTexture(
+      made.dev.queue.copyExternalImageToTexture(
         { source },
-        { texture: ctx.getCurrentTexture(), colorSpace: "srgb", premultipliedAlpha: true },
+        { texture: made.ctx.getCurrentTexture(), colorSpace: "srgb", premultipliedAlpha: true },
         [source.width, source.height],
       );
+      const gl = source.getContext("webgl") as WebGLRenderingContext;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
     },
-    dispose: () => ctx.unconfigure(),
+    state: () => made,
+    dispose() {
+      disposed = true;
+      made?.ctx.unconfigure();
+      made = null;
+    },
   };
-}
-
-/** Counts up when the WebGPU device is gone and every HDR canvas has to be made anew. */
-export function useHdrDeviceEpoch(): number {
-  const [epoch, setEpoch] = useState(0);
-  useEffect(() => {
-    const bump = () => setEpoch((n) => n + 1);
-    lostListeners.add(bump);
-    return () => void lostListeners.delete(bump);
-  }, []);
-  return epoch;
-}
-
-/** Whether the window is on a screen with HDR turned on in Windows. Follows it: it's also false for
- *  a moment after the app starts, until the browser has asked the screen. */
-export function useHdrScreen(): boolean {
-  const [query] = useState(() => window.matchMedia("(dynamic-range: high)"));
-  const [hdr, setHdr] = useState(query.matches);
-  useEffect(() => {
-    const update = () => setHdr(query.matches);
-    update();
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, [query]);
-  return hdr;
 }

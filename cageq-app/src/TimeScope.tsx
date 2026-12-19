@@ -5,7 +5,8 @@ import { listen, emit } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { scopeReader, soundQuiet, workerRing } from "./streams";
 import { onPageHidden, pageHidden } from "./pageHidden";
-import { accentRgb, retuneForRelativeContrast } from "./phosphor";
+import { useHdrScreen } from "./hdrScreen";
+import { accentRgb, backdropRgb, retuneForRelativeContrast } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS } from "./rollScope";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT, beamScale, noteScopeTube } from "./appZoom";
@@ -41,6 +42,8 @@ const DEFAULTS: Params = {
   contrast: 1.4,
   headroom: 8.0,
   bloomWhite: 0.25,
+  hdr: true,
+  hdrPeak: 4,
   speedDim: 1.0,
   ease: 8,
   undistort: true,
@@ -183,6 +186,11 @@ export function TimeScope({
   const mode = view.mode;
   const paramsRef = useRef(view);
   paramsRef.current = view;
+  // On an HDR screen the trace is shown with light above white (hdrCanvas.ts).
+  const hdrScreen = useHdrScreen();
+  const hdrRef = useRef(hdrScreen);
+  hdrRef.current = hdrScreen;
+  const backdropRef = useRef<[number, number, number]>([0, 0, 0]);
 
   // Width tracks the flex row's leftover space (not square, unlike the vectorscope); height tracks
   // `.chart-wrap`'s own `aspect-ratio:720/215` (App.css) via the same wrapper's rendered box, so
@@ -295,7 +303,8 @@ export function TimeScope({
     const screen = screenRef.current;
     if (!screen) return;
     const accent = accentRgb(screen);
-    const state = (): TimeScopeState => ({ params: paramsRef.current, eq: eqRef.current, beamScale: beamRef.current, width: sizeRef.current.w, height: sizeRef.current.h });
+    backdropRef.current = backdropRgb(screen);
+    const state = (): TimeScopeState => ({ params: paramsRef.current, eq: eqRef.current, beamScale: beamRef.current, width: sizeRef.current.w, height: sizeRef.current.h, hdrScreen: hdrRef.current, backdrop: backdropRef.current });
     let active = true;
     let canvases: HTMLCanvasElement[] = [];
     let stop = () => {};
@@ -304,7 +313,7 @@ export function TimeScope({
     // toward white instead of holding steady (see phosphor.ts's closing note).
     const makeCanvases = () => {
       for (const c of canvases) c.remove();
-      canvases = ["vs-peak", "vs-trail"].map((cls) => {
+      canvases = ["vs-peak", "vs-trail", "vs-trail"].map((cls) => {
         const c = document.createElement("canvas");
         c.className = `vectorscope-canvas ${cls}`;
         c.style.width = "100%";
@@ -313,15 +322,15 @@ export function TimeScope({
         screen.insertBefore(c, toolsRef.current);
         return c;
       });
-      return { peakCv: canvases[0], trailCv: canvases[1] };
+      return { peakCv: canvases[0], trailCv: canvases[1], hdrCv: canvases[2] };
     };
     // On this page: the same loop, reading this window's playout clock (streams.ts).
     const onPage = () => {
       if (!active) return;
       stop();
-      const { peakCv, trailCv } = makeCanvases();
+      const { peakCv, trailCv, hdrCv } = makeCanvases();
       const { reader, release } = scopeReader();
-      const r = startTimeScopeRender({ trail: trailCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate() }, state());
+      const r = startTimeScopeRender({ trail: trailCv, hdr: hdrCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate() }, state());
       rendererRef.current = r;
       stop = () => {
         r?.stop();
@@ -329,13 +338,14 @@ export function TimeScope({
       };
     };
     const inWorker = (ring: ArrayBuffer) => {
-      const { peakCv, trailCv } = makeCanvases();
+      const { peakCv, trailCv, hdrCv } = makeCanvases();
       const worker = new Worker(new URL("./timeScopeWorker.ts", import.meta.url), { type: "module" });
       stop = () => worker.terminate(); // until it's set up below: should that throw, `onPage` stops it
       const trail = trailCv.transferControlToOffscreen();
+      const hdr = hdrCv.transferControlToOffscreen();
       const peak = peakCv.transferControlToOffscreen();
-      const init: TimeScopeWorkerIn = { type: "init", trail, peak, ring, accent, frameCap: frameCap(), hidden: pageHidden(), state: state() };
-      worker.postMessage(init, [trail, peak, ring]);
+      const init: TimeScopeWorkerIn = { type: "init", trail, hdr, peak, ring, accent, frameCap: frameCap(), hidden: pageHidden(), state: state() };
+      worker.postMessage(init, [trail, hdr, peak, ring]);
       // A worker that can't draw: on this page instead, on new canvases (these were handed over).
       let gaveUp = false;
       const giveUp = (why: string) => {
@@ -386,10 +396,19 @@ export function TimeScope({
   useEffect(() => {
     rendererRef.current?.set({ width: resW, height: resH });
   }, [resW, resH]);
+  useEffect(() => {
+    rendererRef.current?.set({ hdrScreen });
+  }, [hdrScreen]);
   // The beam's scale (appZoom.ts): it moves with the app's zoom, and in the pop-out with the inline
   // tube's size, noted by the main window — looked at a few times a second rather than every frame.
+  // With it the tube's colour, which the theme can change.
   useEffect(() => {
     const check = () => {
+      const bg = screenRef.current && backdropRgb(screenRef.current);
+      if (bg?.some((v, i) => v !== backdropRef.current[i])) {
+        backdropRef.current = bg;
+        rendererRef.current?.set({ backdrop: bg });
+      }
       const b = beamScale(fill, tubeRef.current);
       if (b === beamRef.current) return;
       beamRef.current = b;
@@ -427,7 +446,7 @@ export function TimeScope({
       setPopSpeedDimStored(POPOUT_SPEED_DIM_DEFAULT);
     }
   };
-  type NumKey = "trailTau" | "tail" | "glow" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "speedDim" | "triggerFilterHz" | "triggerSlope" | "ease";
+  type NumKey = "trailTau" | "tail" | "glow" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "speedDim" | "triggerFilterHz" | "triggerSlope" | "ease" | "hdrPeak";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.01, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
@@ -443,6 +462,7 @@ export function TimeScope({
     { key: "triggerFilterHz", label: t("scope.trigFilter"), hint: t("scope.trigFilterHint"), min: 20, max: 1000, step: 10 },
     { key: "triggerSlope", label: t("scope.trigSlope"), hint: t("scope.trigSlopeHint"), min: 0, max: 2, step: 1 },
     { key: "ease", label: t("scope.ease"), hint: t("scope.easeHint"), min: 0, max: 60, step: 1 },
+    ...(hdrScreen ? [{ key: "hdrPeak" as const, label: t("scope.hdrPeak"), hint: t("scope.hdrPeakHint"), min: 1, max: 8, step: 0.1 }] : []),
   ];
   const rolling = !params.trigger;
   const msPerDiv = rolling
@@ -583,8 +603,8 @@ export function TimeScope({
                   max={cc.max}
                   step={cc.step}
                   value={view[cc.key]}
-                  // The cutoff does nothing with the filter off.
-                  disabled={cc.key === "triggerFilterHz" && view.triggerSlope === 0}
+                  // The cutoff does nothing with the filter off, nor the peak with HDR off.
+                  disabled={(cc.key === "triggerFilterHz" && view.triggerSlope === 0) || (cc.key === "hdrPeak" && !view.hdr)}
                   onChange={(e) => setNum(cc.key, Number(e.currentTarget.value))}
                 />
                 <b>
@@ -601,6 +621,12 @@ export function TimeScope({
               <span className="vs-tune-label">{t("scope.undistort")}</span>
               <input name="scope-undistort" type="checkbox" checked={params.undistort} onChange={(e) => set("undistort", e.currentTarget.checked)} />
             </label>
+            {hdrScreen && (
+              <label className="vs-tune-row vs-tune-check" title={t("scope.hdrHint")}>
+                <span className="vs-tune-label">{t("scope.hdr")}</span>
+                <input name="scope-hdr" type="checkbox" checked={params.hdr} onChange={(e) => set("hdr", e.currentTarget.checked)} />
+              </label>
+            )}
             <FrameCapRow />
           </div>
         )}

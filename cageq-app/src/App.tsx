@@ -5,6 +5,8 @@ import { listen, emit } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { warmUpHdr } from "./hdrCanvas";
+import { useHdrScreen } from "./hdrScreen";
 import { LANGS, setLang, type LangCode } from "./i18n";
 import { loudnessDb } from "./kWeighting";
 import { Band, composedCurveDb, expandHighPass, expandTilts, highPassFc, HP_DEFAULT, logGrid, type ResponseModel, TILT_HI_HZ, TILT_LO_HZ, TILT_MAX_SLOPE } from "./biquad";
@@ -712,6 +714,10 @@ function App() {
   const [theme, setTheme] = useState<"auto" | "light" | "dark">(
     () => (localStorage.getItem("cageq-theme") as "auto" | "light" | "dark" | null) ?? "dark",
   );
+  const hdrScreen = useHdrScreen();
+  useEffect(() => {
+    if (hdrScreen) warmUpHdr();
+  }, [hdrScreen]);
   useEffect(() => {
     const el = document.documentElement;
     if (theme === "auto") el.removeAttribute("data-theme");

@@ -9,7 +9,8 @@ import { scopeReader, soundQuiet } from "./streams";
 import { pageHidden } from "./pageHidden";
 import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
-import { createHdrCanvas, useHdrDeviceEpoch, useHdrScreen, type HdrCanvas } from "./hdrCanvas";
+import { hdrOutput } from "./hdrCanvas";
+import { useHdrScreen } from "./hdrScreen";
 import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
@@ -258,30 +259,10 @@ export function Vectorscope({
   // Whether the trace is on the GPU: whether the GPU offers the path (set once the phosphor
   // exists, below).
   const [gpuTraceOk, setGpuTraceOk] = useState(false);
-  // On an HDR screen a second canvas over the trail's shows it with light above white (hdrCanvas.ts);
-  // everywhere else the trail's own canvas is what's seen, as ever. The render loop picks it up
-  // from the ref once it's ready, and swaps the two in the same frame.
-  const hdrScreen = useHdrScreen();
-  const hdrEpoch = useHdrDeviceEpoch();
-  const hdrRef = useRef<HdrCanvas | null>(null);
-  const hdrAvailable = hdrScreen && gpuTraceOk;
-  const hdrOn = hdrAvailable && params.hdr;
-  useEffect(() => {
-    const cv = hdrCanvasRef.current;
-    if (!hdrOn || !cv) return;
-    let made: HdrCanvas | null = null;
-    let gone = false;
-    void createHdrCanvas(cv).then((h) => {
-      if (gone) return h?.dispose();
-      made = h;
-      hdrRef.current = h;
-    });
-    return () => {
-      gone = true;
-      if (hdrRef.current === made) hdrRef.current = null;
-      made?.dispose();
-    };
-  }, [hdrOn, hdrEpoch]);
+  // On an HDR screen the trace is shown with light above white, on a second canvas (hdrCanvas.ts).
+  const hdrAvailable = useHdrScreen() && gpuTraceOk;
+  const hdrAvailableRef = useRef(false);
+  hdrAvailableRef.current = hdrAvailable;
   const capped = fill && !gpuTraceOk && maxFillResRef.current !== null;
   const res = capped ? Math.min(rawRes, maxFillResRef.current!) : rawRes; // canvas backing-store resolution
 
@@ -438,7 +419,7 @@ export function Vectorscope({
     // The one segment of a beam standing still at the centre — see the idle branch.
     const restSeg = new Float32Array(5);
 
-    let hdrShown: boolean | null = null; // which of the two canvases is seen (hdrRef); null: not set yet
+    const hdr = hdrCanvasRef.current && hdrOutput(hdrCanvasRef.current);
 
     const frameDue = frameGate(); // the optional frame-rate cap (frameLimit.ts)
     const render = (ts: number) => {
@@ -688,31 +669,25 @@ export function Vectorscope({
 
       // 3) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
-      let hdr = hdrRef.current;
-      if (hdr && now - backdropAt > 500) {
+      if (now - backdropAt > 500) {
         backdrop = backdropRgb(cv);
         backdropAt = now;
       }
-      if (phos.setCeiling?.(hdr ? p.hdrPeak : 1, backdrop) !== true) hdr = hdrRef.current = null;
+      hdr?.begin(phos, hdrAvailableRef.current, p.hdr, p.hdrPeak, backdrop);
       phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
-      hdr?.show(cv);
-      if ((hdr !== null) !== hdrShown) {
-        hdrShown = hdr !== null;
-        cv.style.visibility = hdrShown ? "hidden" : "";
-        const over = hdrCanvasRef.current;
-        if (over) over.style.visibility = hdrShown ? "" : "hidden";
-      }
+      hdr?.end(cv);
     };
     const stop = restLoop({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
       hidden: pageHidden,
-      inputs: () => [paramsRef.current, hdrRef.current, cv.width, beamScale(fillRef.current, sideRef.current)],
+      inputs: () => [paramsRef.current, hdrAvailableRef.current, hdr?.state(), cv.width, beamScale(fillRef.current, sideRef.current)],
       settleMs: () => settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab]),
     });
     return () => {
       stop();
+      hdr?.dispose();
       phos.dispose(); // frees the GL textures/programs; a leaked context would survive the unmount
     };
   }, []);
@@ -745,8 +720,8 @@ export function Vectorscope({
       <div className="vs-screen" style={canvasStyle}>
         <canvas ref={gridRef} className="vectorscope-canvas vs-grid" width={res} height={res} style={canvasStyle} aria-hidden="true" />
         <canvas ref={trailRef} className="vectorscope-canvas vs-trail" width={res} height={res} style={canvasStyle} aria-hidden="true" />
-        {/* Sized by what it shows (hdrCanvas.ts); hidden until it shows something. */}
-        <canvas ref={hdrCanvasRef} className="vectorscope-canvas vs-trail" style={{ ...canvasStyle, visibility: "hidden" }} aria-hidden="true" />
+        {/* Sized by what it shows, and empty while it shows nothing (hdrCanvas.ts). */}
+        <canvas ref={hdrCanvasRef} className="vectorscope-canvas vs-trail" style={canvasStyle} aria-hidden="true" />
         <div className="vs-tools">
           {onPopOut && (
             <button type="button" className="vs-tool" title={t("scope.popOut")} onClick={onPopOut}>

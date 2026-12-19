@@ -20,6 +20,7 @@ export type TimeScopeWorkerIn =
   | {
       type: "init";
       trail: OffscreenCanvas;
+      hdr: OffscreenCanvas;
       peak: OffscreenCanvas;
       ring: ArrayBuffer;
       accent: [number, number, number];
@@ -79,6 +80,7 @@ self.onmessage = async (e: MessageEvent<TimeScopeWorkerIn>) => {
     renderer = startTimeScopeRender(
       {
         trail: m.trail,
+        hdr: m.hdr,
         peak: m.peak,
         take: (now) => reader.take(now),
         quiet: (now) => clock.quiet(now),

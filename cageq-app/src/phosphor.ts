@@ -376,9 +376,9 @@ export type Phosphor = {
    * HDR screen (hdrCanvas.ts): the shoulder reaches that much higher, and everything up to
    * DISPLAY_SHOULDER stays as it is. Cheap to call every frame. False if the browser can't give the
    * canvas such a buffer: it goes on showing up to white. Only with `linearLight`. `backdrop`: the
-   * colour behind the canvas, 0..255, for the halo over it (see GLSL_TONE's `shown`).
+   * colour behind the canvas, 0..255, on an HDR screen — at any ceiling, see GLSL_TONE's `shown`.
    */
-  setCeiling?(ceiling: number, backdrop?: readonly [number, number, number]): boolean;
+  setCeiling?(ceiling: number, backdrop?: readonly [number, number, number] | null): boolean;
   /** True for the half-float GL backend; false when running the 8-bit canvas fallback. */
   readonly precise: boolean;
   dispose(): void;
@@ -436,7 +436,7 @@ const DISPLAY_SHOULDER = 0.8;
 // against the trace colour's own (uColourMax, see `noteColour`), which for one hue is N — and
 // works the same on halo light, which has no N of its own. `overexpose` is the display's limit,
 // per channel (see DISPLAY_SHOULDER).
-const GLSL_TONE = `uniform float uContrast, uColourMax, uCeiling; uniform vec3 uBackdrop;
+const GLSL_TONE = `uniform float uContrast, uColourMax, uCeiling; uniform vec4 uBackdrop;
 vec3 contrastLight(vec3 l){ float m = max(l.r, max(l.g, l.b)) / uColourMax; return m > 0.0 ? l * pow(m, uContrast - 1.0) : l; }
 vec3 overexpose(vec3 l){
   const float S = ${DISPLAY_SHOULDER.toFixed(2)};
@@ -444,16 +444,17 @@ vec3 overexpose(vec3 l){
 }
 float toneAlpha(float n){ return linearToSrgb1(min(pow(n, uContrast), 1.0)); }
 // What the canvas gets: the light encoded, and its cover of the backdrop. Halo light covers nothing
-// by itself (it's added, see FS_COMPOSITE), and an 8-bit canvas adds it over the page as it is. An
-// HDR canvas doesn't: light with no alpha was dropped (the halo ended in a hard edge), and with
-// just a little its colour shifted. So there it covers as much as it lights, and brings along the
-// backdrop it covers.
+// by itself (it's added, see FS_COMPOSITE), and the browser adds it over the page as it is. Not once
+// there's an HDR canvas anywhere on the page, though, which makes it blend every canvas, 8-bit ones
+// too, another way: light with no alpha was dropped (the halo ended in a hard edge), and with just a
+// little its colour shifted. So there (uBackdrop.a) it covers as much as it lights, and brings along
+// the backdrop it covers.
 vec4 shown(vec3 l, float n){
   vec3 c = linearToSrgb(overexpose(contrastLight(l)));
   float a = toneAlpha(n);
-  if (uCeiling <= 1.0) return vec4(c, a);
+  if (uBackdrop.a < 0.5) return vec4(c, a);
   float cover = max(a, min(max(c.r, max(c.g, c.b)), 1.0));
-  return vec4(c + (cover - a) * uBackdrop, cover);
+  return vec4(c + (cover - a) * uBackdrop.rgb, cover);
 }`;
 
 // What a frame shows of the accumulator: the light's mean over the time the frame stays on screen,
@@ -1216,7 +1217,7 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
   let colourMax = 1;
   // The display's limit (`setCeiling`), and whether the canvas's own buffer is half-float for it.
   let ceiling = 1;
-  let backdrop: readonly [number, number, number] = [0, 0, 0];
+  let backdrop: readonly [number, number, number] | null = null;
   let deepCanvas = false;
   const applyTone = (prog: WebGLProgram) => {
     const [k, contrast, headroom, bloomWhite] = tone;
@@ -1230,7 +1231,8 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
     gl.uniform1f(gl.getUniformLocation(prog, "uColourMax"), colourMax);
     gl.uniform1f(gl.getUniformLocation(prog, "uBloomWhite"), bloomWhite); // FS_TIGHT's
     gl.uniform1f(gl.getUniformLocation(prog, "uCeiling"), ceiling);
-    gl.uniform3f(gl.getUniformLocation(prog, "uBackdrop"), backdrop[0] / 255, backdrop[1] / 255, backdrop[2] / 255);
+    const [r, g, b] = backdrop ?? [0, 0, 0];
+    gl.uniform4f(gl.getUniformLocation(prog, "uBackdrop"), r / 255, g / 255, b / 255, backdrop ? 1 : 0);
   };
   for (const prog of tonePrograms) applyTone(prog);
   // The canvas's buffer: half-float, or the 8-bit one it starts with. It keeps its format when the
@@ -1899,11 +1901,11 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
       tone = [saturation, contrast, headroom, bloomWhite];
       for (const prog of tonePrograms) applyTone(prog);
     },
-    setCeiling(value, behind = backdrop) {
+    setCeiling(value, behind = null) {
       const deep = linear && value > 1;
       if (deep !== deepCanvas && !setDeepCanvas(deep)) return false;
       const next = deep ? value : 1;
-      if (next !== ceiling || behind.some((v, i) => v !== backdrop[i])) {
+      if (next !== ceiling || String(behind) !== String(backdrop)) {
         ceiling = next;
         backdrop = behind;
         for (const prog of tonePrograms) applyTone(prog);

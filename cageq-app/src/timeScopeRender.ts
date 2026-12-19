@@ -15,6 +15,7 @@ import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector, type TriggerSlope } from "./scopeTrigger";
 import type { Quiet, ScopeTake } from "./scopeClock";
 import { createPhosphor, frameDoseMult, heldDoseMult, settleMs, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments, type TraceSweeps } from "./phosphor";
+import { hdrOutput } from "./hdrCanvas";
 import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, lanczosWeights, LANCZOS_PHASES, MAX_PIECES, PIECE_PX } from "./beamPath";
 import type { ScopeEq } from "./Vectorscope";
@@ -44,6 +45,8 @@ export type Params = {
   contrast: number; // the display response, intensity^contrast (phosphor.ts's setTone) — 1 = linear
   headroom: number; // how far past the display's white the phosphor saturates (phosphor.ts's setTone) — 1 = at white
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
+  hdr: boolean; // on an HDR screen, show light above white (hdrCanvas.ts)
+  hdrPeak: number; // how far above, times white (phosphor.ts's setCeiling)
   speedDim: number; // how much the GPU beam dims where it moves fast — 1 = a real beam's, 0 = a drawn line's
   ease: number; // triggered: how fast the drawn trace eases to each new picture, ms (see SWEEP_HZ's doc) — 0 = off
   undistort: boolean;
@@ -257,13 +260,18 @@ export type TimeScopeState = {
   /** The canvases' backing-store size, device px. */
   width: number;
   height: number;
+  /** Whether the screen is an HDR one (hdrScreen.ts). */
+  hdrScreen: boolean;
+  /** The colour behind the canvases, 0..255 (phosphor.ts's `backdropRgb`). */
+  backdrop: readonly [number, number, number];
 };
 
-/** Where the loop runs and what it reads: its two canvases (the phosphor trace, and the peak lines'
- *  layer above it), its audio (a playout-clock reader's `take`), the accent colour, and the
+/** Where the loop runs and what it reads: its canvases (the phosphor trace, the one over it for an
+ *  HDR screen, and the peak lines' layer), its audio (a playout-clock reader's `take`), the accent colour, and the
  *  frame-rate cap's gate. */
 export type TimeScopeEnv = {
   trail: PhosphorCanvas;
+  hdr: PhosphorCanvas;
   peak: PhosphorCanvas;
   take: (now: number) => ScopeTake;
   /** Whether there's no sound at this time (ScopeClock's `quiet`): the loop rests once the picture settled. */
@@ -304,6 +312,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   // half-float accumulator (phosphor.ts's `precise`).
   if (!phos.precise) (env.warn ?? console.warn)("[TimeScope] phosphor fell back to the 8-bit canvas accumulator (no half-float GPU support)");
   const [ar, ag, ab] = env.accent;
+  const hdr = hdrOutput(env.hdr);
   // The built, crossfading inverse cascade for undistort (biquad.ts's `FadingInverse`): its own
   // running filter state, rebuilt when the EQ or the rate changes.
   let inv: FadingInverse | null = null;
@@ -894,8 +903,10 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
 
     // 4) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
     phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
+    hdr.begin(phos, state.hdrScreen, p.hdr, p.hdrPeak, state.backdrop);
     if (rolling) phos.commit(dt, ROLL_TAU, 1, heldDoseMult(ROLL_TAU, TAU_REF), p.bloom, p.haze);
     else phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
+    hdr.end(cv);
   };
 
   const stop = restLoop({
@@ -903,7 +914,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     canvas: cv,
     quiet: env.quiet,
     hidden: env.hidden,
-    inputs: () => [state.params, state.beamScale, state.width, state.height],
+    inputs: () => [state.params, state.beamScale, state.width, state.height, state.hdrScreen, state.backdrop, hdr.state()],
     settleMs: () => {
       const p = state.params;
       // Rolling: until the silence has filled the screen. Otherwise the trail's fade.
@@ -920,6 +931,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     },
     stop() {
       stop();
+      hdr.dispose();
       phos.dispose(); // frees the GL textures/programs; a leaked context would survive the unmount
     },
   };
