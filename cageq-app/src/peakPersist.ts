@@ -7,25 +7,26 @@
  * prominence test and got a cross and a readout entry at full level, while the trace, which fades
  * over time, barely showed it: a cross over nothing. A candidate now has to be found in
  * `PERSIST_UPDATES` updates first, matched from update to update by frequency, and only those
- * take part in the pick. A short blip therefore can't take one of the five places either.
+ * take part in the pick. What it's then shown as has to hold too (`ROLE_ON` in peakReadout.ts), so
+ * altogether a peak shows from its third update.
  *
  * Counted in updates, not milliseconds: the spectrum steps every 42.7 ms at every window size and
- * sample rate (cageq-monitor's `fft_hop`), so 3 updates is about 85 ms after the first.
+ * sample rate (cageq-monitor's `fft_hop`), so that is about 85 ms after the first.
  */
 
 export type Peak = { hz: number; db: number };
 
 /** Updates a candidate must be found in before it counts as a peak (the first included). */
-export const PERSIST_UPDATES = 3;
+export const PERSIST_UPDATES = 2;
 /** Updates a track may be missing in a row and still continue: a real peak near a threshold
  *  (prominence, the range gate) can drop out for one update without anything having changed, and
  *  having to earn its place again would make its cross blink for ~130 ms. */
 export const PERSIST_MISS_GRACE = 2;
 /** How far a candidate may be from a track's last frequency and still continue it: 1/24 octave, but
- *  at least `PERSIST_MATCH_MIN_HZ`, as the shortest window resolves only ~6 Hz and a low peak's
- *  refined frequency wanders by more than 1/24 octave (under 1 Hz at 22 Hz) between updates. */
+ *  at least `PERSIST_MATCH_MIN_HZ`, as a kick's pitch falls by several Hz between updates (with 3 Hz
+ *  here, a pop song's kick went unmarked half the time) and a low peak's refined frequency wanders. */
 export const PERSIST_MATCH_OCTAVES = 1 / 24;
-export const PERSIST_MATCH_MIN_HZ = 3;
+export const PERSIST_MATCH_MIN_HZ = 8;
 
 type Track = { hz: number; seen: number; missed: number };
 

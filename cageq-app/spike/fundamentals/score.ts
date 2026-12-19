@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 const root = process.argv[2], only = process.argv[3], src = process.env.FINDER_SRC ?? new URL("../../src/", import.meta.url).href;
 const { PeakPersistence } = await import(src + "peakPersist.ts");
 const { findSeries, markOnCurve } = await import(src + "harmonicSeries.ts");
-const { pickEntries, RoleMemory } = await import(src + "peakReadout.ts");
+const { EntryMemory } = await import(src + "peakReadout.ts");
 type P = { hz: number; db: number };
 const WINDOWS = [8192, 16384, 32768];
 const truth = JSON.parse(readFileSync(root + "/truth.json", "utf8"));
@@ -20,13 +20,14 @@ const show = (r: number[]) => `${Number.isNaN(r[0]) ? " -  " : (100 * r[0]).toFi
 console.log("".padEnd(20), WINDOWS.map((w) => `${w}: found, false, role changes/update`.padEnd(40)).join(""));
 for (const [name, { segs, group }] of Object.entries<any>(truth)) {
   const cells = WINDOWS.map((w, wi) => {
-    const persist = new PeakPersistence(), roles = new RoleMemory();
+    const persist = new PeakPersistence(), memory = new EntryMemory();
     let hit = 0, want = 0, bad = 0, n = 0, flips = 0, last = "";
     const odd: Record<string, number> = {};
     for (const [t, a, curve] of JSON.parse(readFileSync(`${root}/sig/${name}.${w}.json`, "utf8")) as [number, number[], number[]][]) {
       const cands: P[] = Array.from({ length: a.length / 2 }, (_, i) => ({ hz: a[2 * i], db: a[2 * i + 1] }));
       const t0 = performance.now();
-      const entries = roles.update(pickEntries(findSeries(markOnCurve(persist.update(cands), curve, 20, 20000), 48000 / w))) as any[];
+      const found = markOnCurve(persist.update(cands), curve, 20, 20000);
+      const entries = memory.update(findSeries(found, 48000 / w), found) as any[];
       times.push(performance.now() - t0);
       const seg = segs.find((s: any) => t >= s.t0 && t < s.t1);
       if (!seg) continue;

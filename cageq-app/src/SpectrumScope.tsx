@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { findSeries, markOnCurve } from "./harmonicSeries";
 import { PeakPersistence } from "./peakPersist";
-import { noteName, PEAK_COUNT, pickEntries, RoleMemory, trackPeaks, type PeakEntry, type TrackedPeak } from "./peakReadout";
+import { EntryMemory, noteName, PEAK_COUNT, trackPeaks, type PeakEntry, type TrackedPeak } from "./peakReadout";
 import { listen, emit } from "@tauri-apps/api/event";
 import { composedCurveDb, type FadingCurve, retargetFadingCurve, stepFadingCurve, undistortable } from "./biquad";
 import { fcHue } from "./fcColor";
@@ -511,7 +511,7 @@ export function SpectrumScope({
     // What the marks and the readout show: the harmonic series among the peaks that have lasted
     // (peakPersist.ts, harmonicSeries.ts, peakReadout.ts), and the spectrum it came from.
     const persist = new PeakPersistence();
-    const roles = new RoleMemory();
+    const entries = new EntryMemory();
     let picked: PeakEntry[] = [];
     let pickedFrom: SpectrumData | null = null;
     // The peak readout's DOM writes, throttled independently of the (unthrottled) crosses below —
@@ -764,7 +764,8 @@ export function SpectrumScope({
           // so switching the axis doesn't change the readout.
           const last = s.db_raw.length - 1;
           const curve = corr ? s.db_raw.map((v, i) => v - corrAt(Math.exp(lnF0 + (lnSpan * i) / last))) : s.db_raw;
-          picked = roles.update(pickEntries(findSeries(markOnCurve(cands, curve, s.f_min, s.f_max), s.resolution_hz)));
+          const found = markOnCurve(cands, curve, s.f_min, s.f_max);
+          picked = entries.update(findSeries(found, s.resolution_hz), found);
           pickedFrom = s;
         }
         const peaks = picked;
@@ -816,7 +817,7 @@ export function SpectrumScope({
         hadPeak = false;
         tracked = [];
         persist.reset();
-        roles.reset();
+        entries.reset();
         for (let j = 0; j < PEAK_COUNT; j++) writeSlot(j, undefined);
       }
 
