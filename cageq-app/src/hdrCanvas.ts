@@ -23,12 +23,29 @@ type GpuContext = { configure(config: object): void; unconfigure(): void; getCur
 type Gpu = { requestAdapter(): Promise<{ requestDevice(): Promise<GpuDevice> } | null> };
 const COPY_DST = 0x02;
 const RENDER_ATTACHMENT = 0x10;
-/** How long after losing the device (a driver reset) to ask for a new one, ms. */
-const LOST_RETRY_MS = 1000;
+/** How long after not getting a device to ask again, ms. */
+const RETRY_MS = 1000;
+/** How long after losing one to leave the GPU alone, ms: asked for a new one at once after a crash of
+ *  the GPU process, a render worker never got its WebGL back, and its scope stayed blank. */
+const LOST_WAIT_MS = 3000;
+/** How many times in a row it may fail before it's taken as not to be had: the driver can need a few
+ *  seconds to come back. */
+const MAX_TRIES = 10;
 
 // One device for the page (and one for the worker), kept: making one takes far longer than a view
 // switch may.
 let device: Promise<GpuDevice | null> | null = null;
+
+function getDevice(): Promise<GpuDevice | null> {
+  if (!device) {
+    const asked = (device = makeDevice());
+    // Not kept if it failed: the next one to ask tries again.
+    void asked.then((d) => {
+      if (!d && device === asked) device = null;
+    });
+  }
+  return device;
+}
 
 async function makeDevice(): Promise<GpuDevice | null> {
   try {
@@ -51,7 +68,7 @@ async function makeDevice(): Promise<GpuDevice | null> {
  *  at the start, not the first view that needs it. While the page keeps it, others take ~25 ms and
  *  hold nothing up, a render worker's and a pop-out's too. */
 export function warmUpHdr(): void {
-  void (device ??= makeDevice());
+  void getDevice();
 }
 
 type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
@@ -76,33 +93,52 @@ export function hdrOutput(target: AnyCanvas): HdrOutput {
   let pending = false;
   let failed = false; // not to be had here: no more tries
   let retryAt = 0;
+  let tries = 0;
   let disposed = false;
   let on = false;
 
   const make = async () => {
     pending = true;
-    const dev = await (device ??= makeDevice());
+    const dev = await getDevice();
     pending = false;
     if (disposed) return;
-    const ctx = dev && (target.getContext("webgpu" as "webgl") as unknown as GpuContext | null);
-    if (!dev || !ctx) return void (failed = true);
-    try {
+    if (!dev) {
+      failed = ++tries >= MAX_TRIES;
+      retryAt = performance.now() + RETRY_MS;
+      return;
+    }
+    tries = 0;
+    const ctx = target.getContext("webgpu" as "webgl") as unknown as GpuContext | null;
+    if (!ctx) return void (failed = true);
+    const configure = (d: GpuDevice) =>
       ctx.configure({
-        device: dev,
+        device: d,
         format: "rgba16float",
         usage: COPY_DST | RENDER_ATTACHMENT, // both are what a copy from a canvas needs
         alphaMode: "premultiplied",
         colorSpace: "srgb",
         toneMapping: { mode: "extended" }, // values above 1 are brighter than white
       });
+    try {
+      configure(dev);
     } catch (e) {
       console.warn("[hdrCanvas] can't configure the canvas", e);
       return void (failed = true);
     }
-    const mine = (made = { dev, ctx });
-    void dev.lost.then(() => {
-      if (made === mine) made = null;
-      retryAt = performance.now() + LOST_RETRY_MS;
+    made = { dev, ctx };
+    // A driver reset, mostly, and the browser's GPU process goes with it. After that this canvas never
+    // shows anything again, whatever device it's given (tried: both scopes stayed blank), so it goes on
+    // without HDR until the view is opened again, with a new canvas.
+    void dev.lost.then(async () => {
+      made = null;
+      failed = true;
+      // If only the device went, the last frame stays over the normal picture, and from a worker
+      // nothing but a frame of another device empties it.
+      await new Promise((r) => setTimeout(r, LOST_WAIT_MS));
+      const next = disposed ? null : await getDevice();
+      if (!next || disposed) return;
+      configure(next);
+      ctx.getCurrentTexture();
     });
   };
   // An empty frame: a texture not drawn to. (`unconfigure` empties the canvas too, but from a worker

@@ -56,9 +56,11 @@ const ROLE_MAX = 7;
  *  while its harmonics go on. Till then such a note stays the fundamental it was, which is why it's
  *  the same number: the one takes over where the other ends. */
 const MISSING_ON = ROLE_MAX;
-/** A peak `WEAK_DB` under the loudest must have held still for this many updates to be shown. The
- *  slopes of a band of noise ripple, and each ripple is a peak for a moment. */
+/** A peak `WEAK_DB` under another within WEAK_OCTAVES must have held still for this many updates to be
+ *  shown. The slopes of a band of noise ripple, and each ripple is a peak for a moment. Not further
+ *  off: a quiet voice over a loud bass went unmarked, as its vibrato never holds still for that long. */
 const WEAK_STEADY = 6;
+const WEAK_OCTAVES = 1.5;
 /** Updates `calm` averages over. */
 const CALM_UPDATES = 8;
 /** How far a pitch may wander and still hold still, semitones, and how far back that's followed,
@@ -203,8 +205,9 @@ export class EntryMemory {
       t.lost = lost ? Math.min(MISSING_ON, t.lost + 1) : Math.max(0, t.lost - 2);
       if (t.asleep) {
         t.asleep = 0;
-        if (fund) t.fund = ROLE_ON;
-        else t.harm = ROLE_ON;
+        // A missing one has to earn it: there's only a guess that the tone is back.
+        if (fund && !lost) t.fund = ROLE_ON;
+        else if (!fund) t.harm = ROLE_ON;
       }
       next.push(t);
     });
@@ -263,15 +266,16 @@ export class EntryMemory {
     if (t.asleep) return [t];
     if (t.fund <= 0 && t.harm <= 0 && t.lost <= 0) return asleep(t);
     if (t.missed) return [t];
-    const at = 2 ** calm(t.recent.slice(-PLACE_ON).map(Math.log2));
+    const still = steadyFor(t.recent, PLACE_SEMITONES);
+    const at = 2 ** calm(t.recent.slice(-Math.max(PLACE_ON, still)).map(Math.log2));
     if (t.place && octaves(t.hz, t.place) < PLACE_OCTAVES) {
       t.away = 0;
       t.held++;
-      if (steadyFor(t.recent, PLACE_SEMITONES) >= PLACE_ON) t.place = at;
+      if (still >= PLACE_ON) t.place = at;
       return [t];
     }
     t.away++;
-    if (steadyFor(t.recent, PLACE_SEMITONES) < PLACE_ON || t.hz > PLACE_MAX_HZ) {
+    if (still < PLACE_ON || t.hz > PLACE_MAX_HZ) {
       if (t.away > AWAY_MAX && t.place) {
         const old = asleep(t);
         Object.assign(t, { id: this.nextId++, place: null, held: 0, returned: false });
@@ -296,15 +300,16 @@ export class EntryMemory {
     const funds = found.filter((t) => !leftover(t, found));
     const level = (t: Track) => (t.isFund ? (t.db ?? t.total) : t.total);
     const top = Math.max(...funds.map((t) => t.total));
-    const loudest = Math.max(...funds.map(level));
-    const weak = (t: Track) => !t.shown && !t.isLost && level(t) < loudest - WEAK_DB && steadyFor(t.recent) < WEAK_STEADY;
+    const weak = (t: Track) =>
+      !t.shown && !t.isLost && steadyFor(t.recent) < WEAK_STEADY && this.tracks.some((o) => !o.asleep && o.db !== null && level(t) < o.db - WEAK_DB && octaves(o.hz, t.hz) < WEAK_OCTAVES);
     const alone: Track[] = [];
     // By their own level here, not the series': a cross belongs on the top of its cluster. (A missing
     // one has only its series' level.)
     for (const t of funds.sort((a, b) => level(b) + keep(b) - level(a) - keep(a))) {
       if (!weak(t) && t.total + keep(t) > top - SERIES_RANGE_DB && apart(t.hz, alone)) alone.push(t);
     }
-    const harms = this.tracks.filter((t) => t.isHarm && !t.isFund && !t.isLost && !weak(t));
+    // Harmonics of something only: a missing fundamental takes longer to be believed than they do.
+    const harms = alone.length ? this.tracks.filter((t) => t.isHarm && !t.isFund && !t.isLost && !weak(t)) : [];
     const ranked = [
       ...alone.map((t) => ({ t, rank: t.total + keep(t) })),
       ...harms.map((t) => ({ t, rank: (t.db ?? t.total) + keep(t) - HARMONIC_BEHIND_DB })),
@@ -317,7 +322,10 @@ export class EntryMemory {
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        const now = { id: t.id, returned: t.returned, hz: t.hz, calmHz: t.place ?? 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: Math.min(STEADY_MAX, Math.max(steadyFor(t.recent), t.held)) };
+        // How long it's been about its place counts only for one come back to it: a slow fall takes
+        // its place along, and would name every note it passes.
+        const steady = Math.max(steadyFor(t.recent), t.returned ? t.held : 0);
+        const now = { id: t.id, returned: t.returned, hz: t.hz, calmHz: t.place ?? 2 ** calm(t.recent.map(Math.log2)), live: t.missed === 0, steady: Math.min(STEADY_MAX, steady) };
         if (!t.isFund && t.isLost) return { ...now, db: null, calmDb: null, role: "missing", n: 1 };
         const level = { db: t.db, calmDb: t.recentDb.length ? calm(t.recentDb) : t.db };
         return t.isFund ? { ...now, ...level, role: "fundamental", n: 1 } : { ...now, ...level, role: "harmonic", n: t.n };

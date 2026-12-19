@@ -669,20 +669,25 @@ export function Vectorscope({
 
       // 3) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
-      if (now - backdropAt > 500) {
-        backdrop = backdropRgb(cv);
-        backdropAt = now;
-      }
       hdr?.begin(phos, hdrAvailableRef.current, p.hdr, p.hdrPeak, backdrop);
       phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
       hdr?.end(cv);
+    };
+    // The tube's colour, which the theme can change, also while the loop rests: looked at now and then.
+    const lookAtBackdrop = () => {
+      const now = performance.now();
+      if (now - backdropAt < 500) return backdrop;
+      backdropAt = now;
+      const bg = backdropRgb(cv);
+      if (bg.some((v, i) => v !== backdrop[i])) backdrop = bg;
+      return backdrop;
     };
     const stop = restLoop({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
       hidden: pageHidden,
-      inputs: () => [paramsRef.current, hdrAvailableRef.current, hdr?.state(), cv.width, beamScale(fillRef.current, sideRef.current)],
+      inputs: () => [paramsRef.current, hdrAvailableRef.current, hdr?.state(), lookAtBackdrop(), cv.width, beamScale(fillRef.current, sideRef.current)],
       settleMs: () => settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab]),
     });
     return () => {
