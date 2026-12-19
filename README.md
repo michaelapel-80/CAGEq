@@ -152,8 +152,8 @@ A few things about the spectrum analyzer specifically:
   not a modern digital one's boxcar/linear-decay density display — a good qualitative read, not an
   exact density measurement.
 
-<img src="docs/SpectrumScope.png" width="830" alt="The spectrum analyzer, with detected peaks marked and
-read out below the chart.">
+<img src="docs/SpectrumScope.png" width="830" alt="The spectrum analyzer, with the fundamentals
+marked, named along the top and read out below the chart.">
 
 The level meter (phosphor-beam rendered, like the scopes) carries true-peak and true-RMS marks.
 The true peak comes from CAGEq's own 8x-oversampling detector, flat up to 20 kHz: it catches the
