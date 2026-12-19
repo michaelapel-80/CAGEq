@@ -1,4 +1,10 @@
-The oscilloscope and the vectorscope now use your HDR screen.
+HDR in the oscilloscope and the vectorscope now costs next to nothing. The notes for 0.25.0 are below.
+
+- **Improved:** with HDR on, the instruments take about half the processor time for drawing that they did
+  in 0.25.0, hardly more than with HDR off. The picture is the same.
+- **Fixed:** after a crash of the graphics driver, HDR stayed off until the view was opened again.
+
+**0.25.0:** The oscilloscope and the vectorscope now use your HDR screen.
 
 - **New:** on a screen with HDR turned on in Windows, the dense parts of the oscilloscope's and the
   vectorscope's trace are brighter than white instead of washing out, so you can see detail in them.
