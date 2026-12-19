@@ -4,7 +4,7 @@
  * new note pushes others into another place. Here each note has its own place, and a jump is one name
  * going out and another appearing further along.
  */
-import { noteHz, noteName, noteNumber, type PeakEntry } from "./peakReadout";
+import { noteHz, noteName, noteNumber, STEADY_MAX, type PeakEntry } from "./peakReadout";
 
 /** How long a name takes to go out once its note is gone, ms: bridges a short dropout, and leaves a
  *  moment's overlap with the note that follows. */
@@ -12,10 +12,18 @@ const FADE_MS = 250;
 /** A name stays while the pitch is within this of it, semitones: past the halfway point to the next
  *  one, so that a voice wavering there doesn't make two names alternate. */
 const STAY_SEMITONES = 0.7;
-/** Below this, Hz, only a `steady` pitch gets a new name: a kick's falls through a semitone every
- *  few updates, down to the bass note it merges with on the curve, and would name each one. Not
- *  further up, where a voice's vibrato or slide should have its names at once. */
-const STEADY_BELOW_HZ = 130;
+/** For how many updates (42.7 ms each) a pitch must have held still to get a new name.
+ *
+ *  Low down, a kick's falls through a semitone every few updates, to the bass note it merges with on
+ *  the curve, and would name each one. A note isn't shown before its second update anyway, so its
+ *  name comes about 55 ms late. On a recording with kick and bass, passing names went from 4 to about
+ *  1 per second, and the bass notes held for 1/3 s all kept theirs.
+ *
+ *  High up, hardly anything is a note: what's found there is a cymbal or a voice's overtone, most
+ *  often for a tenth of a second. A test tone has its name after half a second.
+ *
+ *  In between at once, for a voice's vibrato and slides. */
+const holdNeeded = (hz: number) => (hz < 130 ? 4 : hz > 2000 ? STEADY_MAX : 0);
 /** How much stronger another must be to push out the name it overlaps, dB. */
 const KEEP_DB = 6;
 
@@ -48,7 +56,7 @@ export class NoteLabels {
         }
       }
       if (best) left.delete(best);
-      else if (!e.steady && e.hz < STEADY_BELOW_HZ) continue;
+      else if (e.steady < holdNeeded(e.hz)) continue;
       else this.labels.push((best = { note: Math.round(pitch), level: 0, missing: false, lastSeen: now, drawn: false }));
       best.level = e.db ?? -Infinity;
       best.missing = e.role === "missing";
