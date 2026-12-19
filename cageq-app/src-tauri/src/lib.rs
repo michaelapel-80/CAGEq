@@ -1939,21 +1939,30 @@ pub fn run() {
     // raster) puts a slot switch's repaint there as one 5-16 ms task at 4K, and every canvas
     // waits behind it — the scopes', drawn on a worker, included — so a frame or two dropped on
     // each switch (measured: 0 in 48 switches with this, 1-3 a switch without; steady-state CPU
-    // within noise). WebView2 appends this variable to the browser arguments Tauri passes, and
+    // within noise).
+    //
+    // And let a WebGL canvas show light above white on an HDR screen: the browser has it
+    // (`drawingBufferToneMapping`), but still switched off. Without it the scopes just show up to
+    // white (hdrScreen.ts). The way without a switch, a copy to a WebGPU canvas every frame, doubled
+    // the GPU process's work (measured: 700 -> 1420 million cycles a second; with this 765).
+    //
+    // WebView2 appends this variable to the browser arguments Tauri passes, and
     // takes it for every window this process opens, pop-outs included: they must all match.
     // Set before anything spawns a thread or creates a webview; appended to any value already set.
     #[cfg(windows)]
     {
         const VAR: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
-        const ARG: &str = "--disable-gpu-rasterization";
+        const ARGS: [&str; 2] = ["--disable-gpu-rasterization", "--enable-blink-features=WebGLToneMapping"];
         let mut args = std::env::var(VAR).unwrap_or_default();
-        if !args.contains(ARG) {
-            if !args.is_empty() {
-                args.push(' ');
+        for arg in ARGS {
+            if !args.contains(arg) {
+                if !args.is_empty() {
+                    args.push(' ');
+                }
+                args.push_str(arg);
             }
-            args.push_str(ARG);
-            std::env::set_var(VAR, args);
         }
+        std::env::set_var(VAR, args);
     }
 
     let mut builder = tauri::Builder::default();

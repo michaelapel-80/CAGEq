@@ -186,7 +186,7 @@ export function TimeScope({
   const mode = view.mode;
   const paramsRef = useRef(view);
   paramsRef.current = view;
-  // On an HDR screen the trace is shown with light above white (hdrCanvas.ts).
+  // On an HDR screen the trace is shown with light above white (phosphor.ts's setCeiling).
   const hdrScreen = useHdrScreen();
   const hdrRef = useRef(hdrScreen);
   hdrRef.current = hdrScreen;
@@ -313,7 +313,7 @@ export function TimeScope({
     // toward white instead of holding steady (see phosphor.ts's closing note).
     const makeCanvases = () => {
       for (const c of canvases) c.remove();
-      canvases = ["vs-peak", "vs-trail", "vs-trail"].map((cls) => {
+      canvases = ["vs-peak", "vs-trail"].map((cls) => {
         const c = document.createElement("canvas");
         c.className = `vectorscope-canvas ${cls}`;
         c.style.width = "100%";
@@ -322,15 +322,15 @@ export function TimeScope({
         screen.insertBefore(c, toolsRef.current);
         return c;
       });
-      return { peakCv: canvases[0], trailCv: canvases[1], hdrCv: canvases[2] };
+      return { peakCv: canvases[0], trailCv: canvases[1] };
     };
     // On this page: the same loop, reading this window's playout clock (streams.ts).
     const onPage = () => {
       if (!active) return;
       stop();
-      const { peakCv, trailCv, hdrCv } = makeCanvases();
+      const { peakCv, trailCv } = makeCanvases();
       const { reader, release } = scopeReader();
-      const r = startTimeScopeRender({ trail: trailCv, hdr: hdrCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate() }, state());
+      const r = startTimeScopeRender({ trail: trailCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate() }, state());
       rendererRef.current = r;
       stop = () => {
         r?.stop();
@@ -338,14 +338,13 @@ export function TimeScope({
       };
     };
     const inWorker = (ring: ArrayBuffer) => {
-      const { peakCv, trailCv, hdrCv } = makeCanvases();
+      const { peakCv, trailCv } = makeCanvases();
       const worker = new Worker(new URL("./timeScopeWorker.ts", import.meta.url), { type: "module" });
       stop = () => worker.terminate(); // until it's set up below: should that throw, `onPage` stops it
       const trail = trailCv.transferControlToOffscreen();
-      const hdr = hdrCv.transferControlToOffscreen();
       const peak = peakCv.transferControlToOffscreen();
-      const init: TimeScopeWorkerIn = { type: "init", trail, hdr, peak, ring, accent, frameCap: frameCap(), hidden: pageHidden(), state: state() };
-      worker.postMessage(init, [trail, hdr, peak, ring]);
+      const init: TimeScopeWorkerIn = { type: "init", trail, peak, ring, accent, frameCap: frameCap(), hidden: pageHidden(), state: state() };
+      worker.postMessage(init, [trail, peak, ring]);
       // A worker that can't draw: on this page instead, on new canvases (these were handed over).
       let gaveUp = false;
       const giveUp = (why: string) => {

@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 
-/** Whether the window is on a screen with HDR turned on in Windows, and the browser has what
- *  showing it takes (hdrCanvas.ts). Follows the screen: it's also false for a moment after the app
+/** Whether the window is on a screen with HDR turned on in Windows, and a WebGL canvas can show light
+ *  above white there (phosphor.ts's `setCeiling`; the browser needs a switch for it, see `run` in
+ *  src-tauri's lib.rs). Follows the screen: it's also false for a moment after the app
  *  starts, until the browser has asked it. */
 export function useHdrScreen(): boolean {
   const [query] = useState(() => window.matchMedia("(dynamic-range: high)"));
@@ -12,5 +13,5 @@ export function useHdrScreen(): boolean {
     query.addEventListener("change", update);
     return () => query.removeEventListener("change", update);
   }, [query]);
-  return hdr && "gpu" in navigator;
+  return hdr && "drawingBufferToneMapping" in WebGLRenderingContext.prototype;
 }

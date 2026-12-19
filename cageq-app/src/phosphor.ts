@@ -373,7 +373,7 @@ export type Phosphor = {
   /**
    * The most light a channel may show, against the display's white (1, the default), in effect from
    * the next `commit()`. Above 1 the canvas holds half-float values that go on past white, for an
-   * HDR screen (hdrCanvas.ts): the shoulder reaches that much higher, and everything up to
+   * HDR screen (hdrScreen.ts): the shoulder reaches that much higher, and everything up to
    * DISPLAY_SHOULDER stays as it is. Cheap to call every frame. False if the browser can't give the
    * canvas such a buffer: it goes on showing up to white. Only with `linearLight`. `backdrop`: the
    * colour behind the canvas, 0..255, on an HDR screen — at any ceiling, see GLSL_TONE's `shown`.
@@ -1240,11 +1240,15 @@ function createGl(target: HTMLCanvasElement, linear: boolean): Phosphor | null {
   const RGBA16F = 0x881a;
   const RGBA8 = 0x8058;
   const setDeepCanvas = (deep: boolean): boolean => {
-    const g = gl as WebGLRenderingContext & { drawingBufferStorage?: (format: number, width: number, height: number) => void };
-    if (!g.drawingBufferStorage) return false;
+    const g = gl as WebGLRenderingContext & {
+      drawingBufferStorage?: (format: number, width: number, height: number) => void;
+      drawingBufferToneMapping?: (options: { mode: "standard" | "extended" }) => void;
+    };
+    if (!g.drawingBufferStorage || !g.drawingBufferToneMapping) return false;
     while (gl.getError() !== gl.NO_ERROR && !gl.isContextLost()); // an older error isn't this call's
     g.drawingBufferStorage(deep ? RGBA16F : RGBA8, target.width, target.height);
     if (gl.getError() !== gl.NO_ERROR) return false;
+    g.drawingBufferToneMapping({ mode: deep ? "extended" : "standard" }); // extended: above 1 is brighter than white
     deepCanvas = deep;
     return true;
   };

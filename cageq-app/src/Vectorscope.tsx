@@ -9,7 +9,6 @@ import { scopeReader, soundQuiet } from "./streams";
 import { pageHidden } from "./pageHidden";
 import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
-import { hdrOutput } from "./hdrCanvas";
 import { useHdrScreen } from "./hdrScreen";
 import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
@@ -59,7 +58,7 @@ type Params = {
   contrast: number; // the display response, intensity^contrast (phosphor.ts's setTone) — 1 = linear
   headroom: number; // how far past the display's white the phosphor saturates (phosphor.ts's setTone) — 1 = at white
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
-  hdr: boolean; // on an HDR screen, show light above white (hdrCanvas.ts)
+  hdr: boolean; // on an HDR screen, show light above white (hdrScreen.ts)
   hdrPeak: number; // how far above, times white (phosphor.ts's setCeiling)
   rotate: boolean;
   invert: boolean; // undistort: inverse-filter the loopback back to the pre-EQ source image
@@ -198,7 +197,6 @@ export function Vectorscope({
   const wrapRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLCanvasElement>(null);
   const trailRef = useRef<HTMLCanvasElement>(null);
-  const hdrCanvasRef = useRef<HTMLCanvasElement>(null);
   // This view's cursor on the scope playout clock (scopeClock.ts), read by the rAF loop: each frame
   // takes the audio played since the last one — a ref, so the stream never re-renders React.
   const readerRef = useRef<ScopeReader | null>(null);
@@ -259,7 +257,7 @@ export function Vectorscope({
   // Whether the trace is on the GPU: whether the GPU offers the path (set once the phosphor
   // exists, below).
   const [gpuTraceOk, setGpuTraceOk] = useState(false);
-  // On an HDR screen the trace is shown with light above white, on a second canvas (hdrCanvas.ts).
+  // On an HDR screen the trace is shown with light above white (phosphor.ts's setCeiling).
   const hdrAvailable = useHdrScreen() && gpuTraceOk;
   const hdrAvailableRef = useRef(false);
   hdrAvailableRef.current = hdrAvailable;
@@ -419,7 +417,6 @@ export function Vectorscope({
     // The one segment of a beam standing still at the centre — see the idle branch.
     const restSeg = new Float32Array(5);
 
-    const hdr = hdrCanvasRef.current && hdrOutput(hdrCanvasRef.current);
 
     const frameDue = frameGate(); // the optional frame-rate cap (frameLimit.ts)
     const render = (ts: number) => {
@@ -669,9 +666,8 @@ export function Vectorscope({
 
       // 3) Hand the frame's trace to the accumulator — it decays the history and adds this on top.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
-      hdr?.begin(phos, hdrAvailableRef.current, p.hdr, p.hdrPeak, backdrop);
+      phos.setCeiling?.(hdrAvailableRef.current && p.hdr ? p.hdrPeak : 1, hdrAvailableRef.current ? backdrop : null);
       phos.commit(dt, p.trailTau, p.tail, doseMult, p.bloom, p.haze);
-      hdr?.end(cv);
     };
     // The tube's colour, which the theme can change, also while the loop rests: looked at now and then.
     const lookAtBackdrop = () => {
@@ -687,12 +683,11 @@ export function Vectorscope({
       canvas: cv,
       quiet: soundQuiet,
       hidden: pageHidden,
-      inputs: () => [paramsRef.current, hdrAvailableRef.current, hdr?.state(), lookAtBackdrop(), cv.width, beamScale(fillRef.current, sideRef.current)],
+      inputs: () => [paramsRef.current, hdrAvailableRef.current, lookAtBackdrop(), cv.width, beamScale(fillRef.current, sideRef.current)],
       settleMs: () => settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab]),
     });
     return () => {
       stop();
-      hdr?.dispose();
       phos.dispose(); // frees the GL textures/programs; a leaked context would survive the unmount
     };
   }, []);
@@ -725,8 +720,6 @@ export function Vectorscope({
       <div className="vs-screen" style={canvasStyle}>
         <canvas ref={gridRef} className="vectorscope-canvas vs-grid" width={res} height={res} style={canvasStyle} aria-hidden="true" />
         <canvas ref={trailRef} className="vectorscope-canvas vs-trail" width={res} height={res} style={canvasStyle} aria-hidden="true" />
-        {/* Sized by what it shows, and empty while it shows nothing (hdrCanvas.ts). */}
-        <canvas ref={hdrCanvasRef} className="vectorscope-canvas vs-trail" style={canvasStyle} aria-hidden="true" />
         <div className="vs-tools">
           {onPopOut && (
             <button type="button" className="vs-tool" title={t("scope.popOut")} onClick={onPopOut}>
