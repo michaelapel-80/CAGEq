@@ -52,6 +52,12 @@ const SAME_MIN_HZ = 8;
  *  from 4 to about 1 per second, and the bass notes held for 1/3 s all kept theirs. */
 const STEADY_UPDATES = 4;
 const STEADY_SEMITONES = 0.5;
+/** Two tones closer than this many times the window's resolution are one peak on the curve, so of two
+ *  this close only the one found last is shown: the other's cross would sit on its slope. Typical for
+ *  a kick: the bass note before it is kept, the kick 5 to 10 Hz above it is too far to be the same
+ *  peak, and there were two crosses on one hump (6% of the time in a pop song). The note is almost
+ *  always over by then, and if it isn't, it's shown again once it's found. */
+const MERGED_BINS = 3.5;
 
 type Item = { hz: number; db: number | null; total: number; n: number };
 type Track = Item & {
@@ -64,7 +70,8 @@ type Track = Item & {
   isHarm: boolean;
   isLost: boolean;
   shown: boolean;
-  live: boolean;
+  /** Updates since it was last found: 0 is live. */
+  missed: number;
   /** Its frequency in the last STEADY_UPDATES updates. */
   recent: number[];
 };
@@ -82,9 +89,9 @@ const apart = (hz: number, from: readonly { hz: number }[]) => from.every((e) =>
 export class EntryMemory {
   private tracks: Track[] = [];
 
-  /** Feed one update's series (strongest first) and the peaks they were made of; returns the
-   *  entries to show, ascending by frequency. */
-  update(series: readonly Series[], peaks: readonly CurvePeak[]): PeakEntry[] {
+  /** Feed one update's series (strongest first), the peaks they were made of, and the window's
+   *  resolution as `findSeries` takes it; returns the entries to show, ascending by frequency. */
+  update(series: readonly Series[], peaks: readonly CurvePeak[], resolutionHz: number): PeakEntry[] {
     const inRange = series.filter((s) => s.total > series[0].total - SERIES_RANGE_DB - KEEP_DB);
     const funds: Item[] = inRange.map((s) => ({ hz: s.hz, db: s.db, total: s.total, n: 1 }));
     const harms: Item[] = inRange.flatMap((s) => s.partials.filter((p) => p.n > 1 && p.onCurve).map((p) => ({ hz: p.hz, db: p.db, total: p.db, n: p.n })));
@@ -105,11 +112,11 @@ export class EntryMemory {
     };
     const next: Track[] = [];
     const feed = (item: Item, fund: boolean) => {
-      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, live: true, recent: [] };
+      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, missed: 0, recent: [] };
       const lost = item.db === null;
       // A lost one keeps its last level, and one shown as a harmonic still its number while it's
       // found to be a fundamental.
-      Object.assign(t, item, { db: item.db ?? t.db, n: fund ? t.n : item.n, live: true });
+      Object.assign(t, item, { db: item.db ?? t.db, n: fund ? t.n : item.n, missed: 0 });
       t.fund = fund && !lost ? Math.min(ROLE_MAX, t.fund + 1) : Math.max(0, t.fund - 1);
       t.harm = fund ? Math.max(0, t.harm - 1) : Math.min(ROLE_MAX, t.harm + 1);
       // Not straight to 0: if its peak comes back, the one role lasts till the other is there.
@@ -129,7 +136,7 @@ export class EntryMemory {
         t.harm = Math.max(0, t.harm - 1);
       }
       t.lost = Math.max(0, t.lost - 2);
-      t.live = there !== undefined;
+      t.missed = there ? 0 : t.missed + 1;
       next.push(t);
     }
     for (const t of next) {
@@ -139,12 +146,14 @@ export class EntryMemory {
       t.isLost = t.lost >= MISSING_ON || (t.isLost && t.lost > 0);
     }
     this.tracks = next.filter((t) => t.fund > 0 || t.harm > 0 || t.lost > 0);
-    return this.pick();
+    return this.pick(MERGED_BINS * resolutionHz);
   }
 
-  private pick(): PeakEntry[] {
+  private pick(mergedHz: number): PeakEntry[] {
     const keep = (t: Track) => (!t.shown ? 0 : t.isFund || t.isLost ? KEEP_DB : KEEP_HARMONIC_DB);
-    const funds = this.tracks.filter((t) => t.isFund || t.isLost);
+    const leftover = (t: Track, from: readonly Track[]) => from.some((o) => o.missed < t.missed && Math.abs(o.hz - t.hz) < mergedHz);
+    const found = this.tracks.filter((t) => t.isFund || t.isLost);
+    const funds = found.filter((t) => !leftover(t, found));
     const level = (t: Track) => (t.isFund ? (t.db ?? t.total) : t.total);
     const top = Math.max(...funds.map((t) => t.total));
     const alone: Track[] = [];
@@ -157,12 +166,12 @@ export class EntryMemory {
     const harms = this.tracks.filter((t) => t.isHarm && !t.isFund && !t.isLost).sort((a, b) => (b.db ?? 0) + keep(b) - (a.db ?? 0) - keep(a));
     for (const t of harms) {
       if (listed.length >= PEAK_COUNT) break;
-      if (listed.length && apart(t.hz, listed)) listed.push(t);
+      if (listed.length && apart(t.hz, listed) && !leftover(t, listed)) listed.push(t);
     }
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        const now = { hz: t.hz, live: t.live, steady: isSteady(t.recent) };
+        const now = { hz: t.hz, live: t.missed === 0, steady: isSteady(t.recent) };
         if (t.isFund) return { ...now, db: t.db, role: "fundamental", n: 1 };
         return t.isLost ? { ...now, db: null, role: "missing", n: 1 } : { ...now, db: t.db, role: "harmonic", n: t.n };
       })

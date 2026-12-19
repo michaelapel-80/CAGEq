@@ -771,7 +771,7 @@ export function SpectrumScope({
           const last = s.db_raw.length - 1;
           const curve = corr ? s.db_raw.map((v, i) => v - corrAt(Math.exp(lnF0 + (lnSpan * i) / last))) : s.db_raw;
           const found = markOnCurve(cands, curve, s.f_min, s.f_max);
-          picked = entries.update(findSeries(found, s.resolution_hz), found);
+          picked = entries.update(findSeries(found, s.resolution_hz), found, s.resolution_hz);
           pickedFrom = s;
         }
         const peaks = picked;

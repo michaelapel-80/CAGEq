@@ -27,7 +27,7 @@ for (const [name, { segs, group }] of Object.entries<any>(truth)) {
       const cands: P[] = Array.from({ length: a.length / 2 }, (_, i) => ({ hz: a[2 * i], db: a[2 * i + 1] }));
       const t0 = performance.now();
       const found = markOnCurve(persist.update(cands), curve, 20, 20000);
-      const entries = memory.update(findSeries(found, 48000 / w), found) as any[];
+      const entries = memory.update(findSeries(found, 48000 / w), found, 48000 / w) as any[];
       times.push(performance.now() - t0);
       const seg = segs.find((s: any) => t >= s.t0 && t < s.t1);
       if (!seg) continue;
