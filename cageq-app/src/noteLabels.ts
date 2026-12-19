@@ -12,6 +12,10 @@ const FADE_MS = 250;
 /** A name stays while the pitch is within this of it, semitones: past the halfway point to the next
  *  one, so that a voice wavering there doesn't make two names alternate. */
 const STAY_SEMITONES = 0.7;
+/** Below this, Hz, only a `steady` pitch gets a new name: a kick's falls through a semitone every
+ *  few updates, down to the bass note it merges with on the curve, and would name each one. Not
+ *  further up, where a voice's vibrato or slide should have its names at once. */
+const STEADY_BELOW_HZ = 130;
 /** How much stronger another must be to push out the name it overlaps, dB. */
 const KEEP_DB = 6;
 
@@ -44,6 +48,7 @@ export class NoteLabels {
         }
       }
       if (best) left.delete(best);
+      else if (!e.steady && e.hz < STEADY_BELOW_HZ) continue;
       else this.labels.push((best = { note: Math.round(pitch), level: 0, missing: false, lastSeen: now, drawn: false }));
       best.level = e.db ?? -Infinity;
       best.missing = e.role === "missing";

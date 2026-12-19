@@ -17,6 +17,8 @@ export type PeakEntry = {
   n: number;
   /** Found in this update, not just kept from an earlier one. */
   live: boolean;
+  /** Its pitch has held still for the last few updates: a note, not a kick on its way down. */
+  steady: boolean;
 };
 
 /** A series this far under the strongest isn't listed, dB. */
@@ -44,6 +46,12 @@ const MISSING_ON = ROLE_MAX;
  *  some Hz, for a kick's falling pitch. */
 const SAME_OCTAVES = 1 / 24;
 const SAME_MIN_HZ = 8;
+/** Over how many updates a pitch must stay within how many semitones to be `steady`. 4 are 130 ms
+ *  from first to last, but a note isn't shown before its second anyway, so its name comes about
+ *  55 ms late. On a recording with kick and bass this took the names a kick's fall passes through
+ *  from 4 to about 1 per second, and the bass notes held for 1/3 s all kept theirs. */
+const STEADY_UPDATES = 4;
+const STEADY_SEMITONES = 0.5;
 
 type Item = { hz: number; db: number | null; total: number; n: number };
 type Track = Item & {
@@ -57,7 +65,11 @@ type Track = Item & {
   isLost: boolean;
   shown: boolean;
   live: boolean;
+  /** Its frequency in the last STEADY_UPDATES updates. */
+  recent: number[];
 };
+
+const isSteady = (recent: readonly number[]) => recent.length >= STEADY_UPDATES && 12 * Math.log2(Math.max(...recent) / Math.min(...recent)) <= STEADY_SEMITONES;
 
 const apart = (hz: number, from: readonly { hz: number }[]) => from.every((e) => Math.abs(Math.log2(e.hz / hz)) >= MIN_SPACING);
 
@@ -93,7 +105,7 @@ export class EntryMemory {
     };
     const next: Track[] = [];
     const feed = (item: Item, fund: boolean) => {
-      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, live: true };
+      const t = claim(item.hz) ?? { ...item, fund: 0, harm: 0, lost: 0, isFund: false, isHarm: false, isLost: false, shown: false, live: true, recent: [] };
       const lost = item.db === null;
       // A lost one keeps its last level, and one shown as a harmonic still its number while it's
       // found to be a fundamental.
@@ -121,6 +133,7 @@ export class EntryMemory {
       next.push(t);
     }
     for (const t of next) {
+      t.recent = [...t.recent, t.hz].slice(-STEADY_UPDATES);
       t.isFund = t.fund >= ROLE_ON || (t.isFund && t.fund > 0);
       t.isHarm = t.harm >= ROLE_ON || (t.isHarm && t.harm > 0);
       t.isLost = t.lost >= MISSING_ON || (t.isLost && t.lost > 0);
@@ -149,8 +162,9 @@ export class EntryMemory {
     for (const t of this.tracks) t.shown = listed.includes(t);
     return listed
       .map((t): PeakEntry => {
-        if (t.isFund) return { hz: t.hz, db: t.db, role: "fundamental", n: 1, live: t.live };
-        return t.isLost ? { hz: t.hz, db: null, role: "missing", n: 1, live: t.live } : { hz: t.hz, db: t.db, role: "harmonic", n: t.n, live: t.live };
+        const now = { hz: t.hz, live: t.live, steady: isSteady(t.recent) };
+        if (t.isFund) return { ...now, db: t.db, role: "fundamental", n: 1 };
+        return t.isLost ? { ...now, db: null, role: "missing", n: 1 } : { ...now, db: t.db, role: "harmonic", n: t.n };
       })
       .sort((a, b) => a.hz - b.hz);
   }
