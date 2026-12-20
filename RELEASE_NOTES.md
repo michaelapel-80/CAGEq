@@ -1,4 +1,13 @@
-HDR in the oscilloscope and the vectorscope now costs next to nothing. The notes for 0.25.0 are below.
+The spectrum analyzer now uses your HDR screen too, and the loudness meter no longer gets stuck. The notes
+for 0.25.1 and 0.25.0 are below.
+
+- **New:** on a screen with HDR turned on in Windows, the dense parts of the spectrum analyzer's trace
+  are brighter than white instead of washing out, as in the other two scopes. It can be turned off, and
+  its brightness set, in the instrument's settings.
+- **Fixed:** the LUFS bar got stuck when a player stopped abruptly, without fading out. The sound before
+  the stop also counted towards the loudness of whatever played next, for up to 3 seconds.
+
+**0.25.1:** HDR in the oscilloscope and the vectorscope now costs next to nothing.
 
 - **Improved:** with HDR on, the instruments take about half the processor time for drawing that they did
   in 0.25.0, hardly more than with HDR off. The picture is the same.
