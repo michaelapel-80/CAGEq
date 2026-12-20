@@ -13,9 +13,10 @@ import { fcHue } from "./fcColor";
 import { kWeightingCurve, tiltMode, type TiltMode } from "./kWeighting";
 import { TiltGlyph } from "./TiltGlyph";
 import { soundQuiet, spectrumAt } from "./streams";
+import { useHdrScreen } from "./hdrScreen";
 import { pageHidden } from "./pageHidden";
 import { REST_MIN_MS, restLoop } from "./restLoop";
-import { accentRgb, createPhosphor, retuneForRelativeContrast, settleMs, substepWeights } from "./phosphor";
+import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, substepWeights } from "./phosphor";
 import { sampleSmooth } from "./spline";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { FftSizeRow, type SpectrumData } from "./EqChart";
@@ -53,6 +54,8 @@ type Params = {
   contrast: number; // the display response, intensity^contrast (phosphor.ts's setTone) — 1 = linear
   headroom: number; // how far past the display's white the phosphor saturates (phosphor.ts's setTone) — 1 = at white
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
+  hdr: boolean; // on an HDR screen, show light above white (hdrScreen.ts)
+  hdrPeak: number; // how far above, times white (phosphor.ts's setCeiling)
   /** Bottom of the display range, dBFS (the top is SPEC_TOP_DB). */
   floor: number;
   undistort: boolean;
@@ -75,6 +78,8 @@ const DEFAULTS: Params = {
   contrast: 2.2,
   headroom: 8.0,
   bloomWhite: 0.7,
+  hdr: true,
+  hdrPeak: 4,
   floor: -90,
   undistort: true,
   linear: false,
@@ -369,6 +374,11 @@ export function SpectrumScope({
   const [tuning, setTuning] = useState(false);
   const paramsRef = useRef(params);
   paramsRef.current = params;
+  // On an HDR screen the trace is shown with light above white (phosphor.ts's setCeiling).
+  const [gpuTraceOk, setGpuTraceOk] = useState(false);
+  const hdrAvailable = useHdrScreen() && gpuTraceOk;
+  const hdrAvailableRef = useRef(false);
+  hdrAvailableRef.current = hdrAvailable;
   useEffect(() => onLinearChange?.(params.linear), [params.linear, onLinearChange]);
   // Refreshed every render, read fresh each frame inside the mount-once rAF loop below — same
   // pattern as `paramsRef`.
@@ -496,6 +506,7 @@ export function SpectrumScope({
     // Linear light: the trace's light adds and decays as light (see PhosphorOptions).
     const phos = createPhosphor(cv, { linearLight: true });
     if (!phos) return;
+    setGpuTraceOk(phos.addSweeps !== undefined);
     // Reported live: this view specifically (not TimeScope/Vectorscope) reads much darker on some
     // machines. `precise` (see phosphor.ts) was built for exactly this — silently falling back from
     // the half-float GPU accumulator to the old 8-bit one on a GPU that can't render half-float, or
@@ -504,6 +515,9 @@ export function SpectrumScope({
     // DevTools on an affected machine without needing to reproduce it here first.
     if (!phos.precise) console.warn("[SpectrumScope] phosphor fell back to the 8-bit canvas accumulator (no half-float GPU support)");
     const [ar, ag, ab] = accentRgb(cv);
+    // The tube's colour, for the halo over it on an HDR canvas (see Vectorscope.tsx).
+    let backdrop = backdropRgb(cv);
+    let backdropAt = 0;
 
     let last = performance.now();
     // The stroke gradient depends only on theme + plot geometry + glow — cached and rebuilt only
@@ -923,14 +937,24 @@ export function SpectrumScope({
 
       // TAU_REF/p.trailTau is the Trail/Glow orthogonality fix — see TAU_REF's own doc.
       phos.setTone?.(p.saturation, p.contrast, p.headroom, p.bloomWhite);
+      phos.setCeiling?.(hdrAvailableRef.current && p.hdr ? p.hdrPeak : 1, hdrAvailableRef.current ? backdrop : null);
       phos.commit(dt, p.trailTau, p.tail, TAU_REF / p.trailTau, p.bloom, p.haze);
+    };
+    // The tube's colour, which the theme can change, also while the loop rests: looked at now and then.
+    const lookAtBackdrop = () => {
+      const now = performance.now();
+      if (now - backdropAt < 500) return backdrop;
+      backdropAt = now;
+      const bg = backdropRgb(cv);
+      if (bg.some((v, i) => v !== backdrop[i])) backdrop = bg;
+      return backdrop;
     };
     const stop = restLoop({
       draw: render,
       canvas: cv,
       quiet: soundQuiet,
       hidden: pageHidden,
-      inputs: () => [paramsRef.current, eqRef.current, cv.width, cv.height, hoverRef.current, snapRequested()],
+      inputs: () => [paramsRef.current, hdrAvailableRef.current, lookAtBackdrop(), eqRef.current, cv.width, cv.height, hoverRef.current, snapRequested()],
       settleMs: () => Math.max(REST_MIN_MS, settleMs(paramsRef.current.trailTau, paramsRef.current.tail, paramsRef.current.contrast, [ar, ag, ab])),
     });
     return () => {
@@ -953,7 +977,7 @@ export function SpectrumScope({
   };
 
   const set = <K extends keyof Params>(k: K, v: Params[K]) => setParams((prev) => ({ ...prev, [k]: v }));
-  type NumKey = "trailTau" | "tail" | "glow" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "floor";
+  type NumKey = "trailTau" | "tail" | "glow" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "hdrPeak" | "floor";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.02, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
@@ -964,6 +988,7 @@ export function SpectrumScope({
     { key: "contrast", label: t("scope.contrast"), hint: t("scope.contrastHint"), min: 1, max: 3, step: 0.05 },
     { key: "headroom", label: t("scope.headroom"), hint: t("scope.headroomHint"), min: 0.5, max: 16, step: 0.1 },
     { key: "bloomWhite", label: t("scope.bloomWhite"), hint: t("scope.bloomWhiteHint"), min: 0, max: 1, step: 0.05 },
+    ...(hdrAvailable ? [{ key: "hdrPeak" as const, label: t("scope.hdrPeak"), hint: t("scope.hdrPeakHint"), min: 1, max: 8, step: 0.1 }] : []),
     { key: "floor", label: t("scope.floor"), hint: t("scope.floorHint"), min: -150, max: -30, step: 5 },
   ];
 
@@ -1097,12 +1122,19 @@ export function SpectrumScope({
                   max={cc.max}
                   step={cc.step}
                   value={params[cc.key]}
+                  disabled={cc.key === "hdrPeak" && !params.hdr}
                   onChange={(e) => set(cc.key, Number(e.currentTarget.value))}
                 />
                 <b>{params[cc.key].toFixed(cc.step >= 1 ? 0 : cc.step >= 0.1 ? 1 : cc.step >= 0.01 ? 2 : 3)}</b>
               </label>
             ))}
             <div className="vs-tune-sep" />
+            {hdrAvailable && (
+              <label className="vs-tune-row vs-tune-check" title={t("scope.hdrHint")}>
+                <span className="vs-tune-label">{t("scope.hdr")}</span>
+                <input name="spectrum-hdr" type="checkbox" checked={params.hdr} onChange={(e) => set("hdr", e.currentTarget.checked)} />
+              </label>
+            )}
             <label className="vs-tune-row vs-tune-check" title={t("scope.undistortHint")}>
               <span className="vs-tune-label">{t("scope.undistort")}</span>
               <input name="spectrum-undistort" type="checkbox" checked={params.undistort} onChange={(e) => set("undistort", e.currentTarget.checked)} />
