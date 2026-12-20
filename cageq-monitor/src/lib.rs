@@ -2127,6 +2127,7 @@ mod windows_impl {
         blocks: [f64; SHORT_TERM_BLOCKS], // each block's mean energy, a ring; zero before any audio
         next: usize,                      // the ring's oldest block, written next
         filled: usize,                    // frames measured of the block still filling up
+        silent: usize,                    // blocks of the current gap entered so far (`gap`)
         integrated: Reading,
         range: Reading,
     }
@@ -2137,6 +2138,7 @@ mod windows_impl {
                 blocks: [0.0; SHORT_TERM_BLOCKS],
                 next: 0,
                 filled: 0,
+                silent: 0,
                 integrated: Reading::new(f64::NEG_INFINITY),
                 range: Reading::new(f64::NAN),
             }
@@ -2164,9 +2166,24 @@ mod windows_impl {
                     self.filled = 0;
                 }
             }
+            self.silent = 0;
             self.integrated.stale = true;
             self.range.stale = true;
             Ok(())
+        }
+
+        /// No audio has come for `gap` so far: that time is silence, so momentary and short-term
+        /// fall as they would on a silent stream. A player that closes its stream mid-sound leaves
+        /// the endpoint delivering nothing, not zeros, and the windows would otherwise stand still,
+        /// and still hold the old sound when the next one starts. `ebu` isn't told: integrated and
+        /// range leave silence out anyway.
+        fn gap(&mut self, gap: Duration) {
+            let blocks = (gap.as_millis() / u128::from(LOUDNESS_BLOCK_MS)) as usize;
+            for _ in 0..blocks.saturating_sub(self.silent).min(SHORT_TERM_BLOCKS) {
+                self.blocks[self.next] = 0.0;
+                self.next = (self.next + 1) % SHORT_TERM_BLOCKS;
+            }
+            self.silent = self.silent.max(blocks);
         }
 
         /// LUFS over the last `n` blocks.
@@ -2309,11 +2326,16 @@ mod windows_impl {
             let before = queue.len();
             let packet = capture.read_from_device_to_deque(&mut queue)?;
             let got_data = queue.len() > before;
+            // Not for a shorter wait: that's a late packet, and what's in it continues the last one.
+            let gap = last_signal.elapsed();
+            if gap >= SILENCE_GAP {
+                loudness.gap(gap);
+            }
             if got_data {
                 // An idle endpoint's loopback delivers nothing at all, so audio after a gap
                 // doesn't continue the samples before it: the true-peak filter starts afresh
                 // rather than ringing on the join (see `restart_after_gap`).
-                if last_signal.elapsed() >= SILENCE_GAP {
+                if gap >= SILENCE_GAP {
                     tp.restart_after_gap();
                 }
                 last_signal = Instant::now();
@@ -2606,6 +2628,37 @@ mod windows_impl {
             assert_eq!(l.integrated.value, ebu.loudness_global().unwrap());
             assert_eq!(l.range.value, ebu.loudness_range().unwrap());
             assert!(!l.integrated.stale && !l.range.stale);
+        }
+
+        /// A stream that just ends reads as one that goes on silent, reported in whatever steps the
+        /// capture loop comes round: the windows empty, and sound after the gap isn't averaged with
+        /// the sound before it. Integrated stays where it was.
+        #[test]
+        fn a_gap_counts_as_silence() {
+            let tone = |a: f32, ms: usize| -> Vec<f32> { (0..96 * ms).map(|i| a * ((i / 2) as f32 * 0.13).sin()).collect() };
+            let (mut ebu, mut fed) = (loudness_meter(2, 48_000), loudness_meter(2, 48_000));
+            let (mut l, mut lib) = (Loudness::default(), Loudness::default());
+            l.add(&mut ebu, &tone(0.5, 4000)).unwrap();
+            lib.add(&mut fed, &tone(0.5, 4000)).unwrap();
+            let (loud, integrated) = (l.short_term(), ebu.loudness_global().unwrap());
+            let same = |a: f64, b: f64| clamp_lufs(a) == clamp_lufs(b) || (a - b).abs() < 0.1;
+            let mut silent = 0; // ms fed to the library
+            for ms in [300, 316, 333, 700, 705, 1500, 2900] {
+                l.gap(Duration::from_millis(ms));
+                lib.add(&mut fed, &tone(0.0, ms as usize / 10 * 10 - silent)).unwrap();
+                silent = ms as usize / 10 * 10;
+                assert!(same(l.momentary(), lib.momentary()), "{ms} ms: {} vs {}", l.momentary(), lib.momentary());
+                assert!(same(l.short_term(), lib.short_term()), "{ms} ms: {} vs {}", l.short_term(), lib.short_term());
+            }
+            assert!(l.short_term() < loud - 10.0);
+            l.gap(Duration::from_secs(3600));
+            assert_eq!(clamp_lufs(l.short_term()), LUFS_FLOOR);
+            assert_eq!(ebu.loudness_global().unwrap(), integrated);
+            // A quiet sound after it reads as itself at once, and a second gap counts from its own start.
+            l.add(&mut ebu, &tone(0.05, 400)).unwrap();
+            assert!((l.momentary() - (loud - 20.0)).abs() < 0.2, "{} after {loud}", l.momentary());
+            l.gap(Duration::from_millis(400));
+            assert_eq!(clamp_lufs(l.momentary()), LUFS_FLOOR);
         }
 
         /// The idle fade ends with the display at its floor, then stops reporting changes until

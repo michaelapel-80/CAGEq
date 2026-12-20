@@ -705,7 +705,9 @@ export function Meter({
         </div>
         <div className="vbar-group" title={t("meter.lufsTitle")}>
           <div className="vbar" aria-hidden="true">
-            <i ref={lufsFillRef} className="vbar-lufs" style={{ height: live ? undefined : "0%" }} />
+            {/* Height set by the stream, also while not `live`: after a stream just ends, it falls to
+                nothing over the short-term window's 3 s. */}
+            <i ref={lufsFillRef} className="vbar-lufs" style={{ height: "0%" }} />
             <i className="vbar-ticks" />
             {live && <i ref={lufsMarkRef} className="vbar-lufs-m" />}
           </div>
