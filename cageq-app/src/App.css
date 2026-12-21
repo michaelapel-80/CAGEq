@@ -412,7 +412,7 @@ select:disabled {
    `height: calc(100% - 0.5rem); margin-top: 0.5rem`. `aspect-ratio` on a plain (non-replaced) box
    is only a *default* for auto-sizing — content that wants more room is legally allowed to grow
    the box past it — so any small disagreement between those three could grow `.chart-wrap`, which
-   `chartAreaHeight` (App.tsx, still needed — see its own comment, it does something unrelated)
+   `chartAreaExtra` (App.tsx, still needed — see its own comment, it does something unrelated)
    then propagated to the other views too, compounding into a real, live-reported runaway-expansion
    bug (eventually a page scrollbar at the default window size).
    `overflow: hidden` was added as a hard cap while chasing that, then REMOVED once the JS height

@@ -1,8 +1,13 @@
 # cageq-apo — CAGEq's own Audio Processing Object
 
-Replaces the Equalizer APO runtime dependency. A COM DLL loaded into
-`audiodg.exe`, implementing only the subset CAGEq actually uses: four RBJ biquad types
-plus a preamp, driven by a live control channel instead of EqAPO's file-reload model.
+CAGEq's own audio engine, the alternative to Equalizer APO. A COM DLL loaded into
+`audiodg.exe`, implementing only the subset CAGEq actually uses: peaking, shelf, band-pass
+and high-pass biquads (RBJ or warping-corrected) plus a preamp, retuned in place over a live
+control channel instead of EqAPO's file-reload model.
+
+Users never touch the scripts below: the app's setup panel drives `cageq-apo-setup.exe`
+(`cageq-apo-backend`), which installs, registers and attaches the DLL. The scripts are for
+testing a build by hand on a VM.
 
 ## Why it is half C++
 
@@ -48,11 +53,11 @@ broken one can silence an endpoint.
 Take a VM snapshot first. `unregister.ps1` restores the endpoint from a backup this makes,
 but the snapshot is the thing that always works.
 
-## Stage B procedure
+## Testing a build by hand
 
-Stage B answers one question: **does our APO load into audiodg and pass audio?** The DSP is
-deliberately an identity passthrough — adding filters before that is answered would only
-make a failure harder to localise.
+The first question for any new build is **does it load into audiodg and pass audio?** Ask it
+with no correction written for the endpoint (the APO then passes audio through unchanged), so a
+failure isn't mixed up with a filter problem.
 
 On the VM, elevated:
 
@@ -63,16 +68,13 @@ On the VM, elevated:
 
 | Result | Meaning |
 |---|---|
-| Loaded **and** audio still plays | **Stage B passes** — it loads and passes audio through |
+| Loaded **and** audio still plays | It loads and passes audio through |
 | Not loaded | Check `DisableProtectedAudioDG=1` first (see below) — that is the gate. Then try `-Slot LFX`, then Event Viewer → System |
 | Loaded but silence | It loads but the RT path or format negotiation is wrong — the more informative failure |
 
 5. Soak ~10 minutes: start/stop playback, change the endpoint's sample format, switch the
    default device. Watch for glitches, audiodg CPU spikes, crashes.
 6. `scripts\unregister.ps1 -EndpointId <GUID>`, then revert the snapshot.
-
-**Status: stage B passed on the VM, 2026-08-30.** `CAGEqApo.dll` loads into audiodg and
-audio keeps playing through it (EFX slot).
 
 ## The load gate — signing is NOT it
 
@@ -94,10 +96,10 @@ HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio
 ```
 
 **This is exactly what Equalizer APO's own installer does** (`Setup/Setup.nsi:279`, removed
-again on uninstall at `:332`; its `Wiki/Developer.txt` states the purpose outright). CAGEq
-currently *depends* on EqualizerAPO, so every existing CAGEq user already has this key set —
-switching to CAGEq's own APO asks nothing new of them, and the shipped `EqualizerAPO.dll` is
-itself unsigned.
+again on uninstall at `:332`; its `Wiki/Developer.txt` states the purpose outright), and the
+shipped `EqualizerAPO.dll` is itself unsigned. So anyone who has Equalizer APO installed
+already has this key set; for everyone else the setup panel's "open the gate" step
+(`cageq-apo-setup open-gate`) sets it.
 
 ## Attaching to an endpoint takes three values, not one
 
@@ -113,8 +115,8 @@ until Equalizer APO had been installed once. Per endpoint, in
 
 The processing-modes value is the one that bites: EqAPO's installer writes it only
 `if (!exists)`, so once it had run, our CLSID silently inherited its declaration. On a clean
-machine there is nothing to inherit and the APO is skipped in silence. Stage D's installer
-must write all three itself. (`{C18E2F7E-…}` is `AUDIO_SIGNALPROCESSINGMODE_DEFAULT`; slot
+machine there is nothing to inherit and the APO is skipped in silence. So
+`cageq-apo-setup attach` writes all three itself. (`{C18E2F7E-…}` is `AUDIO_SIGNALPROCESSINGMODE_DEFAULT`; slot
 index 7 = EFX, 6 = MFX, 5 = SFX — the legacy LFX/GFX slots predate processing modes.)
 
 Trade-off to carry into the UI, quoting EqAPO's own docs: applications requiring a secure
@@ -131,9 +133,12 @@ band PK 105 6.0 0.70
 band HSC 8000 -3.0 0.70
 ```
 
-Persistent by design, not fed live: EqualizerAPO reads `config.txt` at load, so a correction
-is active from boot whether or not a GUI is running, and an APO driven only by a live control
-channel would apply EQ *only while CAGEq is open*. Write one with `scripts\write-config.ps1`.
+Persistent by design: EqualizerAPO reads `config.txt` at load, so a correction is active from
+boot whether or not a GUI is running, and an APO driven only by the live control channel would
+apply EQ *only while CAGEq is open*. The control channel (`src/control.rs`) layers on top of the
+file, for edit latency only. The format, including version 2's `model analog-matched` and the
+`HPQ` high-pass token, is documented in `src/config.rs`. Write one by hand with
+`scripts\write-config.ps1`.
 
 **This file is parsed inside audiodg — a service account — from a path an unelevated user can
 write.** The parser treats it as hostile: reparse points refused (a directory junction needs
@@ -143,15 +148,19 @@ and refuse-don't-clamp bounds on gain, Q, preamp and frequency — the last of w
 safety limit as much as a security one, since a filter at or above Nyquist can be unstable
 and an unstable biquad's output grows without bound.
 
-That is defence in depth, not the fence: **the install must ACL that directory** so it is not
-writable by every user on the machine (`write-config.ps1 -Elevated` does this), or one user
-can silently alter another's EQ regardless of how careful the parser is.
+That is defence in depth, not the fence: **that directory must be ACL'd** so it is not
+writable by every user on the machine (`cageq-apo-setup` does this as part of setup;
+`write-config.ps1 -Elevated` does it by hand), or one user can silently alter another's EQ
+regardless of how careful the parser is.
 
 ## Files
 
 | Path | |
 |---|---|
-| `src/lib.rs` | Rust core — DSP, RT contract, C ABI. Everything with judgement in it |
+| `src/lib.rs` | Rust core — RT contract and the C ABI the shim calls. Everything with judgement in it is under `src/` |
+| `src/dsp.rs` | The filter engine: biquad cascade, preamp, coefficient ramps and crossfades |
+| `src/config.rs` | The persistent per-endpoint config and its parser |
+| `src/control.rs`, `src/channel.rs` | The live control channel: protocol, and the shared-memory plumbing |
 | `shim/cageq_apo.cpp` | C++ COM shim — base class, class factory, registration |
 | `shim/cageq_apo.def` | DLL exports (the four COM entry points) |
 | `build.bat` | Builds both halves into `build/CAGEqApo.dll` |
@@ -160,5 +169,5 @@ can silently alter another's EQ regardless of how careful the parser is.
 | `scripts/write-config.ps1` | Write a correction for one endpoint; `-Elevated` also locks the directory's ACL |
 | `scripts/sign.ps1` | Self-signed Authenticode, in-box tooling only (**VM only**) |
 
-CLSID `{530052E1-2CD4-400A-AC2B-0D19273AD5B7}` is declared in `shim/cageq_apo.cpp` and
-`scripts/register.ps1` — keep them in sync.
+CLSID `{530052E1-2CD4-400A-AC2B-0D19273AD5B7}` is declared in `shim/cageq_apo.cpp`,
+`cageq-apo-backend` (`setup.rs`, `lib.rs`) and the two registration scripts — keep them in sync.

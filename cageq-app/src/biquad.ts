@@ -236,11 +236,11 @@ export const UNDISTORT_FADE_MS = 10;
  * instant new filters arrived, which is exactly the bug this fixes. A scope/spectrum that snaps
  * to a new inverse filter mid-stream applies the *new* filter's math to samples that are still
  * the *old* filter's real output — a genuine, computable discontinuity that looks exactly like a
- * DSP glitch, even though the real (crossfaded) audio never had one. See `apo-switch-artifacts`
- * memory, "NOT a bug", for how that got mistaken for one.
+ * DSP glitch, even though the real (crossfaded) audio never had one, and was once mistaken for
+ * one.
  *
- * Deliberately simpler than the real engine's mid-switch handling (`Cascade::apply_coeffs`'s
- * `switch_outgoing`, which pins the *original* pre-switch chain even through a retarget): this
+ * Deliberately simpler than the real engine's mid-switch handling (`Cascade::start_crossfade` in
+ * cageq-apo, which keeps the *original* pre-switch chain as the outgoing bank even through a retarget): this
  * always fades from whatever the previous target was, so a rapid run of retargets (a live tone
  * drag) just keeps chaining short fades rather than tracking one true origin. That is a visual
  * approximation, not the audio path, so smooth-and-simple wins over exact.

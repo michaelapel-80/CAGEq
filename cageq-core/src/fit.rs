@@ -9,9 +9,9 @@
 //! superseded within the same effort once the fetch itself moved to Rust) and
 //! `calculate_filters` (the reference implementation this was validated against, see
 //! `cageq-core/tests/rust_vs_sidecar.rs`) both still exist and work, just unused by
-//! this crate — browsing the catalogue to find a path in the first place
-//! (`list_headphones`/`list_targets`/`measurement_curves`) is a separate piece of work
-//! (a GitHub tree-API index build, not just a file fetch+parse) still on the sidecar.
+//! this crate. Browsing the catalogue to find a path in the first place
+//! (`list_headphones`/`list_targets`/`measurement_curves`) moved to Rust too, see
+//! `catalog.rs`.
 //!
 //! ## What counts as "no fit needed"
 //! A request with neither `headphone` nor `measurement` (and no explicit `flat: true`)

@@ -165,7 +165,7 @@ function computeCorrectionCurve(eq: ScopeEq, s: SpectrumData, n: number, sampleR
  *  EQ, bin layout, axis mode, or sample rate actually changes, not on every 60 fps frame, and
  *  retargeted through a `FadingCurve` (biquad.ts) rather than swapped outright — snapping it the
  *  instant the EQ changes used to manufacture a one-frame jump in the drawn trace that isn't in
- *  the real (crossfaded) audio at all, see `apo-switch-artifacts` memory, "NOT a bug". `sampleRate`
+ *  the real (crossfaded) audio at all (a drawing artefact, easily mistaken for an audio glitch). `sampleRate`
  *  isn't cosmetic either: a biquad's response depends on it via the bilinear transform, and this
  *  used to silently assume `biquad.ts`'s default 48 kHz regardless of the device's real rate.
  *  `linear` needs its own explicit tracking, not just `curve.to.length`: `N_LIN_BINS`/`N_LOG_BINS`
@@ -521,9 +521,8 @@ export function SpectrumScope({
 
     let last = performance.now();
     // The stroke gradient depends only on theme + plot geometry + glow — cached and rebuilt only
-    // when the key actually changes, instead of every frame (see EqChart's identical
-    // `specGradCache` fix — a fresh CanvasGradient costs the GPU compositor a shader/texture
-    // upload each time, a real contributor to the GPU-memory growth diagnosed earlier this session).
+    // when the key actually changes, instead of every frame (a fresh CanvasGradient costs the GPU
+    // compositor a shader/texture upload each time, which once showed up as GPU-memory growth).
     let gradKey = "";
     let grad: CanvasGradient | null = null;
     // What the marks and the readout show: the harmonic series among the peaks that have lasted

@@ -3,7 +3,7 @@
 //! (`cageq-app`'s `start_test_generator` command, driving `TestSignal::start_generator`) — one
 //! source of truth for the actual DSP math, so the two "drivers" (a CLI loop, a Tauri-controlled
 //! background thread) can't independently drift the way `testtone.rs`'s own `--isp` construction
-//! briefly did earlier this session (a wrong, then-unshared, copy of this exact math).
+//! once briefly did (a wrong, then-unshared, copy of this exact math).
 //!
 //! Platform-agnostic on purpose — none of this touches WASAPI — even though both of its actual
 //! callers are Windows-only; keeps it buildable and testable on any target.
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(high.len(), TONE_TABLE_LEN);
     }
 
-    /// The actual regression test for the bug this session found live: at `round(rate/hz)` table
+    /// The actual regression test for a bug found live: at `round(rate/hz)` table
     /// sizing, a 15,437 Hz tone at 48 kHz played at 16,000 Hz instead (`table_len` rounds to 3).
     /// Runs the real per-sample playback loop (`wavetable_step`/`wavetable_sample`, exactly what
     /// `render_generator`/`testtone.rs` do) and estimates the resulting frequency from rising

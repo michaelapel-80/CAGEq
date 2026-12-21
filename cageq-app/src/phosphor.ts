@@ -123,7 +123,7 @@ const TAIL_FLOOR_PER_SEC = 0.0015;
 /** Reference frame rate the "dose" (this frame's contribution to the accumulator) is normalized
  *  against — see `commit()`'s `dt`-scaling of it below for why this exists at all. 240, not a
  *  rounder 60, because it's the refresh rate of the machine every glow/tau default in these views
- *  was actually tuned on this session — anchoring here means that machine's look is EXACTLY
+ *  was actually tuned on — anchoring here means that machine's look is EXACTLY
  *  unchanged by this fix (dt/DOSE_REF_DT == 1 there), and it's every *other* refresh rate that gets
  *  compensated to match it, rather than the reverse.
  *

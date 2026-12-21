@@ -182,8 +182,8 @@ pub enum ResponseModel {
     AnalogMatched,
 }
 
-/// One device's managed configuration. Deserializable so the sidecar's
-/// `calculate_filters` reply maps straight onto it.
+/// One device's managed configuration. Deserializable since the days the sidecar's
+/// `calculate_filters` reply mapped straight onto it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceConfig {
     /// Which endpoint this applies to, as the backend addresses it. Today that is the

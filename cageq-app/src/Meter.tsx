@@ -42,8 +42,8 @@ const BAR_TOP_GAP = 14;
 // Level bar: Vectorscope's own connected, velocity-bucketed beam trace (see Vectorscope.tsx's
 // mechanism doc), collapsed from its 2D X-Y goniometer down to 1D — X pinned at the bar's centre (a
 // thick stroke fills the width on its own), only Y (the sample's instantaneous dB height) varies.
-// Worked out and calibrated in cageq-app/spike/meter.html before landing here — see that file's
-// header for the full history (three revisions: wrong comparison, no connected beam, velocity
+// Worked out and calibrated in cageq-app/spike/meter.html (removed after 0.25.2, still in git) — see
+// that file's header for the full history (three revisions: wrong comparison, no connected beam, velocity
 // measured in the wrong domain, a tau/glow mismatch) and for the direct verification that the
 // initially-stripy look was a synthetic-test-tone artifact (a single perfectly periodic wave
 // revisiting the same discrete heights every cycle), not a flaw in this mechanism.

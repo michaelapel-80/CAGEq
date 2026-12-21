@@ -388,11 +388,11 @@ impl CageqApoBackend {
         // `is_isolate_audition`'s own doc. A push that *crosses* that boundary (starting or
         // ending an isolate audition) is a wholesale replacement of the correction, which
         // `Cascade::start_ramp` cannot do safely: it pairs `start[i]`/`target[i]` purely by
-        // slot, so several unrelated bands independently fading toward `PASSTHROUGH` on the
-        // same shared clock can sum into a real spike (measured, on a real correction, at
-        // +22 dB above both endpoints — see `cageq-apo::dsp`'s
-        // `a_coefficient_ramp_spikes_on_this_real_correction`). `start_crossfade` sidesteps
-        // that entirely; an in-place edit (an isolate drag's own continuation, or an ordinary
+        // slot. Bands fading toward `PASSTHROUGH` on one shared clock once summed into a real
+        // spike (+22 dB on a real correction); ramping to each band's neutral twin fixed that
+        // (`cageq-apo::dsp`'s `a_coefficient_ramp_no_longer_spikes_on_this_real_correction`),
+        // but a swap to something unrelated is still a crossfade's job. `start_crossfade` does
+        // that cleanly; an in-place edit (an isolate drag's own continuation, or an ordinary
         // tone edit, or an A/B slot switch — deliberately unaffected, see that test's own doc)
         // still wants the ramp, so this only fires on the actual boundary crossing.
         //
@@ -491,7 +491,7 @@ impl EqBackend for CageqApoBackend {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             // No reload to collide with: coefficients are pushed into a running filter, so
-            // there is no minimum spacing to respect (MIN_WRITE_SPACING evaporates).
+            // there is no minimum spacing to respect (`cageq-config-writer`'s `EQAPO_MIN_WRITE_SPACING` doesn't apply).
             min_write_spacing: std::time::Duration::ZERO,
             // The APO ramps coefficients in place with filter state carried, paced to the size
             // of the change (`ramp_ms_for` in dsp.rs, not the fixed 8 ms this comment used to
@@ -1766,7 +1766,7 @@ mod tests {
 
     /// The two triggers `isolate_boundary_crossed` covers, and the two things it must leave
     /// alone: an ordinary edit or an A/B slot switch (`is_isolate` false on both sides) never
-    /// crossfades regardless of `opened_new_slot` — that would re-litigate the already-made
+    /// crossfades regardless of `isolate_slot_changed` — that would re-litigate the already-made
     /// decision to keep those on the ramp (see `cageq-apo::dsp`'s
     /// `retuning_live_does_not_splatter...` for why).
     #[test]
@@ -1777,7 +1777,7 @@ mod tests {
         assert!(isolate_boundary_crossed(true, false, false), "leaving isolate must crossfade");
         // A drag continuing, but jumping far enough to open a fresh slot instead of reusing the
         // sweep's own one — the bug this test guards: `is_isolate` stays true throughout, so
-        // only `opened_new_slot` distinguishes this from an ordinary in-place retune.
+        // only `isolate_slot_changed` distinguishes this from an ordinary in-place retune.
         assert!(
             isolate_boundary_crossed(true, true, true),
             "a far-enough drag jump mid-isolate must also crossfade, not just entering/leaving"

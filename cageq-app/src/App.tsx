@@ -101,7 +101,7 @@ type Selection = { headphone: string | null; target: string | null };
 // waiting on the ~1–2 s cold AutoEq fit (launch-from-cache). Exactly the fields the
 // core needs to seed a slot and compose the preamp: the composed bands + the two curve
 // quantities (+ the chart reference). The fit is deterministic in its inputs, so the
-// cached bands equal a fresh fit's; a background re-fit reconciles/​warms the sidecar.
+// cached bands equal a fresh fit's; a background re-fit warms the backend's fit cache.
 // `model`: what the fit was computed in — absent in blobs saved before the model existed (RBJ).
 type PersistedFit = { device: string; filters: Band[]; g_target_db: number; g_max_peak_db: number; reference_curve: { f: number; db: number }[]; model?: ResponseModel };
 // Resume blob (UI-owned shape; the backend stores/returns it verbatim).
@@ -223,7 +223,7 @@ const presetSig = (model: string, measurementPath: string, targetPath: string, f
 type LoadedRef = { id: string; name: string; at?: number | "head"; sig: string };
 
 /** The custom bands actually written: every enabled stage's enabled bands, in stage order —
- *  what rides to the sidecar (appended to the AutoEq fit) and drives the policy. */
+ *  what rides to the backend (appended to the AutoEq fit) and drives the policy. */
 /** A high-pass band leaves here as its second-order sections (`expandHighPass`): the backend, the
  *  applied filter list it hands back, and so `totalBandsUsed` all count sections, which is what
  *  CAGEq's own APO actually runs. */
@@ -235,7 +235,7 @@ const appliedBands = (st: Stages): Band[] =>
  *  concerned: the config file has no write-time cap, so an oversized correction wrote to disk
  *  without complaint and then failed invisibly the next time anything tried to load or push it
  *  (the live push's own refusal was discarded, and a load failure inside audiodg never crosses
- *  back to the app at all — see `apo_switch_artifacts` memory for the fuller trace). The
+ *  back to the app at all). The
  *  EqAPO backend has no equivalent limit, so this only bites once CAGEq's own APO is the active
  *  backend — exactly the case that's now reachable without a restart. Checked client-side
  *  instead: refusing to add a band that would exceed it here is the only place in the whole
@@ -740,7 +740,7 @@ function App() {
   // is open, and `setState` would re-render the *entire* App tree (every panel, the grid, the
   // library) on every frame indefinitely — real, continuous work that a plain function component
   // doesn't skip just because its own JSX output doesn't end up changing. EqChart reads the ref
-  // itself via its own rAF loop (same pattern as Vectorscope's `scopeRef`), so arrival never
+  // itself via its own rAF loop (the same pattern the scopes use), so arrival never
   // touches React at all.
   const spectrumRef = useRef<SpectrumData | null>(null);
   // The selected output's live mix sample rate (Hz), reported by the loopback monitor (read-only
@@ -904,7 +904,7 @@ function App() {
   // the attribution — and any unsaved-edit dirty state — survives a restart. `ver` is the tag.
   const [slotPreset, setSlotPreset] = useState<Record<"A" | "B", LoadedRef | null>>({ A: null, B: null });
   // Last computed fit per editable slot, persisted into the resume blob so the next launch
-  // writes EQ immediately from cache instead of waiting on the cold sidecar fit.
+  // writes EQ immediately from cache instead of waiting on a cold fit.
   const [slotFits, setSlotFits] = useState<Record<"A" | "B", PersistedFit | null>>({ A: null, B: null });
   // Which editable slots have a fit cached in the backend *this session*. After a
   // restart-restore the frontend has each slot's inputs but the backend cache is empty,
@@ -932,7 +932,7 @@ function App() {
   }, [loading, hasResult, chartWrapHeight, chartAreaExtra]);
   const [applying, setApplying] = useState(false);
 
-  // Fit `inp` into `slot` via the sidecar and record it (cached bands, hydrated flag).
+  // Fit `inp` into `slot` via the backend and record it (cached bands, hydrated flag).
   // The single place a slot is (re)fitted; callers set `result` from the return value.
   async function writeFit(slot: "A" | "B", inp: SlotInputs, dev: AudioDevice): Promise<ApplyResult> {
     // Solo: while a band is soloed, the *applied* cascade is the soloed view (auto-gain via the
@@ -969,15 +969,13 @@ function App() {
   }
 
   useEffect(() => {
-    // Headphone/target catalogue: a round trip to the sidecar (`core.request_with_deadline` on
-    // the Rust side), so even a warm on-disk index still waits on the sidecar's own numpy/scipy/
-    // autoeq import time before answering at all. Kicked off immediately but deliberately NOT
+    // Headphone/target catalogue: on first launch (or a stale cache) this fetches the AutoEq
+    // index over the network, several seconds. Kicked off immediately but deliberately NOT
     // awaited inline below — nothing on the resume-from-cache fast path (seed_slot/
-    // activate_slot, both explicitly sidecar-free) actually needs it, so blocking `loading` on it
-    // meant a returning user with a cached correction stared at a spinner for the sidecar's own
-    // startup cost for no reason EqChart cared about. Populated in the background whenever it
-    // resolves; the one place that still genuinely needs it (no-resume fallback, below) awaits the
-    // same promise directly rather than re-requesting it.
+    // activate_slot) actually needs it, so blocking `loading` on it would keep a returning user
+    // with a cached correction staring at a spinner for no reason EqChart cares about. Populated
+    // in the background whenever it resolves; the one place that still genuinely needs it
+    // (no-resume fallback, below) awaits the same promise directly rather than re-requesting it.
     const catalogue = Promise.all([
       invoke<{ headphones: Headphone[] }>("list_headphones"),
       invoke<{ targets: Target[] }>("list_targets"),
@@ -1069,7 +1067,7 @@ function App() {
           try {
             if (activeFit) {
               // Fast path: the active slot was just seeded → write it from cache (instant),
-              // then warm the sidecar's fit cache in the background so the first tone edit
+              // then warm the backend's fit cache in the background so the first tone edit
               // doesn't pay the cold fit. The warm is fire-and-forget (no write, no race).
               // Nothing to warm for a flat slot — there's no measurement fit to pre-cache.
               const applied = await invoke<ApplyResult>("activate_slot", { slot: activeSlotName });
@@ -1091,7 +1089,7 @@ function App() {
           // No resume (or active slot was empty/Dry): pre-fill the pickers from the older
           // last-selection, Harman as the default target. Genuinely needs the catalogue to
           // validate/search against — the one place in this effect that has no way around
-          // waiting on the sidecar (there's no cached correction to show early here anyway).
+          // waiting on the catalogue (there's no cached correction to show early here anyway).
           const [hp, tg] = await catalogue;
           const sel = await invoke<Selection>("get_selection");
           const savedHp = sel.headphone ? hp.headphones.find((h) => h.path === sel.headphone) : undefined;
@@ -2647,7 +2645,7 @@ function App() {
   // active source of truth every chart view fills identically (see App.css's `.chart-wrap` doc for
   // the full "why": this replaces CSS `aspect-ratio` as the primary mechanism, since aspect-ratio on
   // a plain box is only a *default* for auto-sizing that in-flow content could grow past, which is
-  // what caused a real, live-reported runaway-expansion bug this session). Derived from width only,
+  // what once caused a runaway-expansion bug). Derived from width only,
   // never from any view's own content, so nothing rendered inside `.chart-wrap` can grow it — by
   // construction, not by convention.
   //
@@ -2747,7 +2745,7 @@ function App() {
   // arrives a beat later once activate_slot / the re-fit resolves.
   const activeFit = activeSlot === "A" || activeSlot === "B" ? slotFits[activeSlot] : null;
 
-  // The active slot's composed bands split into its AutoEq fit and the custom tail. The sidecar
+  // The active slot's composed bands split into its AutoEq fit and the custom tail. The backend
   // appends the (summed) custom filters after the AutoEq bands, so the fit is everything before
   // that tail. Drawn as fixed diamonds; the tone bands stay draggable. Sourced from the cached
   // fit first so the read-only AutoEq stage doesn't flash a wrong-length slice of the *previous*
@@ -3373,12 +3371,10 @@ function App() {
         </p>
       )}
 
-      {/* Only waits on the sidecar at all when there's no cached fit to resume from (first
+      {/* Only waits on a fit at all when there's no cached fit to resume from (first
           launch, or a headphone/target never fit before) — the resume-from-cache path
-          (seed_slot/activate_slot) is local-only, so a returning user's own last correction no
-          longer sits behind the Python DSP sidecar's cold-start cost (numpy/scipy read cold from
-          disk after a reboot — a couple of seconds; the OS file cache makes repeat launches fast
-          — plus the one-time import) just to draw what's already known. The headphone/target
+          (seed_slot/activate_slot) needs no fit, so a returning user's own last correction is
+          drawn straight away. The headphone/target
           catalogue (needed for search, not for drawing an already-known correction) loads
           independently in the background and no longer gates this at all — see the startup
           effect's own doc. */}

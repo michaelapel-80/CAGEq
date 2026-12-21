@@ -570,7 +570,7 @@ mod windows_impl {
     /// plus interpolating between spectrum events instead of snapping). A slower constant here
     /// used to add its own multi-hop lag *underneath* the front-end's persistence — two decays
     /// compounding into a sluggish "slow fall" that no front-end tuning could get out from under,
-    /// since it was baked into the values themselves before they ever left the sidecar.
+    /// since it was baked into the values themselves before they ever left the backend.
     ///
     /// **Deliberately a fixed number of seconds, not a fraction of the hop** — tried the latter
     /// (`SPEC_TAU_HOPS = 0.469`, reproducing this exact 0.02s/43ms ratio at the default window,
@@ -1232,7 +1232,7 @@ mod windows_impl {
     /// at 14.5kHz — `cageq-monitor/tests/decimation_spike.rs`'s `old_max_vs_new_gaussian_on_pink_noise`),
     /// so a `*(hi-lo)` reading grows right along with it for any broadband signal — flat instead of
     /// the correct -3dB/octave for pink noise, confirmed to ~0.02dB of theory once removed
-    /// (`gaussian_floor_bias_on_pink_noise`, `width_matched_density_final_check`). Simply dropping
+    /// (`decimation_spike.rs`'s `gaussian_floor_bias_on_pink_noise`). Simply dropping
     /// the `*(hi-lo)` factor — reporting the Gaussian-weighted AVERAGE, not the average scaled up by
     /// the span it was estimated over — is the fix. The pre-normalized *sum* (`acc`, everything
     /// below divides by `wsum` to get; this function's second return value) is worth keeping
@@ -1245,7 +1245,7 @@ mod windows_impl {
     /// weighting).
     ///
     /// This does cost something for an isolated TONE: sigma still widens with frequency (needed —
-    /// `decimation_spike.rs`'s `debug_12khz_window_scan` shows a sigma that *doesn't* track the
+    /// a 12 kHz window scan during the decimation investigation showed a sigma that *doesn't* track the
     /// bin's own width can miss real content sitting away from the bin's centre entirely, ~76 bins
     /// off in that measured case), and averaging a tone's few genuinely-loud bins together with an
     /// increasingly wide window of near-silent neighbours dilutes it — a real, ~19dB droop measured
@@ -1287,7 +1287,7 @@ mod windows_impl {
             // alone, a floored bin would sum a constant-Hz bandwidth while its own nominal band
             // keeps shrinking with frequency — and for pink noise (density ∝ 1/f) that reads +3
             // dB/octave *higher* toward low frequencies, ≈ +9 dB at 20 Hz (measured; see the
-            // `pink_noise_reads_flat_...` test). Scaling by `half_width / sigma` restores what a
+            // `db_raw_reads_pink_noise_flat_down_to_the_low_end` test). Scaling by `half_width / sigma` restores what a
             // kernel of the bin's own width would have summed, i.e. the band power the display bin
             // actually spans. (`density` above needs no such correction — dividing by `wsum`
             // already normalizes the kernel's width away.)

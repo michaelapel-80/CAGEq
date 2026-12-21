@@ -32,7 +32,7 @@
 //!   32: `n` (l, r) pairs (f32).
 //! - **meter**, **spectrum** — 4: array count (u32); 8: a time, 100 ns units (f64: the spectrum's
 //!   `t_end`, else 0); 16: the arrays, each its length (u32) then its values (f32), in the order
-//!   `meter_arrays` / `spectrum_arrays` give them.
+//!   `write_meter` / `write_spectrum` list them.
 //!
 //! The page reads an update only once the count says it's complete, and only within the last
 //! `slots - 8` — a slot is rewritten a full lap later, so a read would have to stall for most of

@@ -66,7 +66,7 @@ pub use cageq_config_writer::{EqApoBackend, detect_eqapo_config_dir, eqapo_drive
 
 /// What the UI asks the core to apply. `device` selects the target; `inputs`
 /// carries the DSP-specific payload (measurement, target curve, custom filters, …)
-/// opaque to the core — it flattens into the JSON sent to the sidecar. Against the
+/// opaque to the core — it flattens into the fit request (`fit.rs`). Against the
 /// stub, `inputs` can be empty.
 #[derive(Debug, Clone, Serialize)]
 pub struct CalcRequest {
@@ -267,7 +267,7 @@ pub struct CurvePoint {
     pub db: f64,
 }
 
-/// The sidecar's `calculate_filters` reply: the fitted filters plus the two
+/// A fit's result (once the sidecar's `calculate_filters` reply): the fitted filters plus the two
 /// curve-derived quantities the core composes the preamp from. The DSP reports these
 /// physical quantities; the *policy* (base pre-gain, clipping ceiling) lives here.
 /// Cached per slot so switching is a pure re-write — no re-fit.
@@ -644,13 +644,13 @@ impl Core {
     }
 
     /// Load a **pre-computed** fit (persisted from a previous session) into `slot`
-    /// *without* calling the sidecar. This is the launch-from-cache path: the frontend
+    /// *without* fitting. This is the launch-from-cache path: the frontend
     /// saved the last fit's composed bands + the two curve quantities, so at startup the
     /// app can restore the exact EQ it had — writing cageq.txt immediately via
     /// [`Core::activate_slot`] — instead of waiting on the ~1–2 s cold AutoEq fit. It
     /// only seeds the cache (and the shared device); it does **not** activate or write, so
     /// seeding both slots is safe and order-independent. The caller then activates the
-    /// slot that was active last session, and may warm the sidecar's own fit cache in the
+    /// slot that was active last session, and may warm the fit cache in the
     /// background so the first tone edit is instant. `Slot::Dry` has no fit to seed.
     ///
     /// Correctness rests on the AutoEq fit being deterministic in its inputs (measurement

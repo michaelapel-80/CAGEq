@@ -805,8 +805,8 @@ export function EqChart({
     // The undoing correction curve (filter response + preamp, dB), retargeted through a
     // `FadingCurve` rather than swapped outright when `eqBands`/`preampDb` change — same fix,
     // same reasoning as SpectrumScope's own `CorrCache`: snapping it the instant the EQ changes
-    // draws a one-frame jump in the backdrop that isn't in the real (crossfaded) audio at all,
-    // see `apo-switch-artifacts` memory, "NOT a bug". This chart's backdrop is the more useful
+    // draws a one-frame jump in the backdrop that isn't in the real (crossfaded) audio at all —
+    // a drawing artefact, easily mistaken for an audio glitch. This chart's backdrop is the more useful
     // undistort view for dynamic content (music, not a tone), so the same fix matters more here.
     // Read once: `--accent` has one definition, theme or not, and per frame it was a style lookup and
     // a parse up to 240 times a second.
