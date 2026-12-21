@@ -386,8 +386,11 @@ pub fn publish(block: &mut ControlBlock, preamp_db: f64, coeffs: &[RawCoeffs], c
 
     // Odd: readers now know the payload is in flux. The fence keeps the payload writes below
     // it; a Release store alone only keeps what came before it above.
-    let start = block.seq.load(Ordering::Relaxed);
-    block.seq.store(start.wrapping_add(1), Ordering::Relaxed);
+    //
+    // `| 1`, not `+ 1`: a writer that died between these two stores left the count odd, and
+    // counting on from there would mark every finished update as one in flux, for good.
+    let writing = block.seq.load(Ordering::Relaxed) | 1;
+    block.seq.store(writing, Ordering::Relaxed);
     std::sync::atomic::fence(Ordering::Release);
 
     unsafe {
@@ -403,13 +406,28 @@ pub fn publish(block: &mut ControlBlock, preamp_db: f64, coeffs: &[RawCoeffs], c
     }
 
     // Even again, and Release so a reader that sees this value also sees everything above.
-    block.seq.store(start.wrapping_add(2), Ordering::Release);
+    block.seq.store(writing.wrapping_add(1), Ordering::Release);
     true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app can die in the middle of a publish, leaving the count odd. The next one repairs it.
+    #[test]
+    fn a_publish_recovers_from_a_writer_that_died_in_one() {
+        let mut b = zeroed();
+        assert!(publish(&mut b, -6.0, &[stable()], false));
+        let died_in = b.seq.load(Ordering::Relaxed) + 1;
+        b.seq.store(died_in, Ordering::Relaxed);
+        let mut snap = Snapshot::default();
+        assert_eq!(try_read(&b, &mut snap), ReadOutcome::Torn);
+
+        assert!(publish(&mut b, -7.0, &[stable()], false));
+        assert!(matches!(try_read(&b, &mut snap), ReadOutcome::Updated(_)));
+        assert_eq!(snap.preamp_db, -7.0);
+    }
 
     /// The verdict channel. A writer cannot predict whether an update will be applied: it can
     /// check stability, finiteness and range, but the loudness ceiling is a property of the
