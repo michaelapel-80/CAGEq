@@ -1,5 +1,29 @@
-The spectrum analyzer now uses your HDR screen too, and the loudness meter no longer gets stuck. The notes
-for 0.25.1 and 0.25.0 are below.
+A security fix, and uninstalling now removes everything. If you have ever set up CAGEq's own audio engine,
+please update and click **Repair permissions** when CAGEq asks. The notes for 0.25.2 to 0.25.0 are below.
+
+- **Security:** setting up CAGEq's own audio engine on a device, or taking it off again, left that device's
+  effect settings in the Windows registry open to every program on the PC. A program already running on
+  your PC could have used that to choose which installed audio effect Windows' audio service loads, and in
+  combination with another weakness perhaps to gain higher rights. We know of no case where this
+  happened. New setups no longer do this. **Updating alone doesn't repair it**, because the app has no
+  administrator rights: CAGEq checks at launch and offers the repair, which needs one administrator
+  prompt and doesn't interrupt the sound. If you only ever used Equalizer APO, you are not affected.
+  - **You took the engine off, or uninstalled CAGEq?** The settings are still open. Install this version,
+    click **Repair permissions**, then uninstall it again if you like.
+  - The repair closes the access. It can't tell whether another program changed a device's effects before.
+- **Fixed:** uninstalling CAGEq left its audio engine attached and running. It now goes too, after one
+  administrator prompt, and whatever it had replaced on a device is put back. Updates keep it.
+- **Fixed:** if something went wrong while CAGEq was starting, it could overwrite your presets and your last
+  session with empty ones.
+- **Fixed:** after a crash of CAGEq at the wrong moment, EQ changes no longer reached its audio engine.
+- **Fixed:** the meters stopped on devices with a low sample rate, such as a Bluetooth headset in a call.
+- **Fixed:** when the selected device was unplugged and came back, the meters stayed on the other one.
+- **Fixed:** after a pause, sound from before it showed up again on the spectrum analyzer, and a single
+  invalid sample could blank the meters for good.
+- **Fixed:** the keyboard shortcuts work with Caps Lock on, and no longer interfere with the self-test.
+
+**0.25.2:** The spectrum analyzer now uses your HDR screen too, and the loudness meter no longer gets
+stuck.
 
 - **New:** on a screen with HDR turned on in Windows, the dense parts of the spectrum analyzer's trace
   are brighter than white instead of washing out, as in the other two scopes. It can be turned off, and
