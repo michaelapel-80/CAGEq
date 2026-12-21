@@ -28,6 +28,9 @@ the target machine needs **no Python** — the app never spawns one.
      once it's there.
 3. Pick a headphone + measurement, a target, and **Apply** — audio changes.
 
+To remove CAGEq, uninstall it in Windows' settings. If its own engine is set up, Windows asks for
+administrator permission once more, to take that off the machine too (audio cuts out briefly).
+
 That's it. First launch fetches the ~6800-headphone AutoEq index once (~9 s, needs
 internet); measurement CSVs are fetched on demand and cached under `%LOCALAPPDATA%\CAGEq\cache`.
 With neither engine attached yet, CAGEq still launches normally (it points Equalizer APO's
@@ -136,3 +139,14 @@ Nothing about this is automatic on install: setup is driven from the app's own p
 wants (and the answer changes when they buy a DAC). An installer *may* call
 `cageq-apo-setup.exe register` and `open-gate` for the machine-wide half; the per-device
 `attach` belongs to the app.
+
+**Uninstalling does take the engine along.** The uninstaller (`src-tauri/installer-hooks.nsh`) asks
+`cageq-apo-setup leftovers` whether anything of it is on the machine and, if so, runs `reset`
+elevated: detached everywhere (unplugged devices too) with whatever it displaced put back,
+unregistered, DLL, records and corrections deleted. `DisableProtectedAudioDG` is cleared as well,
+except while Equalizer APO is installed or if it was already set when CAGEq was first registered.
+If the prompt is declined, the user chooses between trying again, keeping CAGEq, and leaving the
+engine behind. An upgrade is not an uninstall, although a newer installer runs the old version's
+uninstaller by default: that one runs in place instead of from a temp folder, which is how the hook
+tells them apart. So picking "Uninstall" on the installer's own maintenance page removes only the
+app; uninstall through Windows' settings to remove everything.

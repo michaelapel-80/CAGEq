@@ -881,6 +881,8 @@ function App() {
   // build matters again every launch (a shipped fix silently not applying), where the nudge is
   // a one-time preference that deserves to be dropped once declined.
   const [apoStaleDismissed, setApoStaleDismissed] = useState(false);
+  const [exposedDismissed, setExposedDismissed] = useState(false); // this session only: it comes back until repaired
+  const [repairing, setRepairing] = useState(false);
   // App version (from tauri.conf.json via getVersion) — shown in the footer so a deployed build is
   // identifiable ("I'm on vX"). The single authoritative product version.
   const [appVersion, setAppVersion] = useState("");
@@ -2552,6 +2554,20 @@ function App() {
       ? computeEngineReason(apoDeviceStatus, selectedDevice.eqapo_enabled, selectedDevice.eqapo_pattern)
       : null;
 
+  const showExposed = !exposedDismissed && (apoDeviceStatus?.exposed.length ?? 0) > 0;
+  async function repairPermissions() {
+    setRepairing(true);
+    setError("");
+    try {
+      await invoke("apo_setup_run", { action: "repair" }); // declining the prompt isn't an error
+      setApoDeviceStatus(await invoke<ApoSetupStatus>("apo_setup_status", { endpoint: selectedDevice?.eqapo_pattern ?? null }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setRepairing(false);
+    }
+  }
+
   const showApoNudge = apoNudgeDismissed === false && engineReason === "eqapo";
 
   // Whether the capture the instruments read has `result`'s correction in it: an engine running on
@@ -3356,6 +3372,21 @@ function App() {
           <span>💡 {tr("apoSetup.tryNudge")}</span>
           <button type="button" onClick={dismissApoNudge} style={{ fontSize: "0.85em" }}>
             {tr("apoSetup.tryNudgeDismiss")}
+          </button>
+        </p>
+      )}
+
+      {/* Security: an earlier version left a device's settings open to every program. Updating the
+          app can't fix that (it has no administrator rights), so it has to ask. With its own button,
+          unlike the notices around it: it concerns people who no longer use the engine, too. */}
+      {!loading && showExposed && (
+        <p style={{ color: "#b8860b", fontSize: "0.85em", margin: "0 0 0.8em", display: "flex", alignItems: "center", gap: "0.5em", flexWrap: "wrap" }}>
+          <span>⚠ {tr("apoSetup.exposed")}</span>
+          <button type="button" disabled={repairing || !apoDeviceStatus?.helper_available} onClick={() => void repairPermissions()} title={tr("apoSetup.uacHint")} style={{ fontSize: "0.85em" }}>
+            {repairing ? tr("apoSetup.working") : tr("apoSetup.repair")}
+          </button>
+          <button type="button" onClick={() => setExposedDismissed(true)} style={{ fontSize: "0.85em" }}>
+            {tr("apoSetup.repairLater")}
           </button>
         </p>
       )}

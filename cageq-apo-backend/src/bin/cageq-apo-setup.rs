@@ -19,6 +19,9 @@
 
 use cageq_apo_backend::setup::{self, Action};
 
+/// Exit code of `leftovers` when there are some. `installer-hooks.nsh` compares with it.
+const LEFTOVERS: u8 = 10;
+
 fn main() -> std::process::ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -32,6 +35,16 @@ fn main() -> std::process::ExitCode {
     if args.first().map(String::as_str) == Some("status") {
         print_status(&mut out);
         return out.finish(std::process::ExitCode::SUCCESS);
+    }
+
+    // For the uninstaller: is there anything of the engine to remove? The code says it, so that a
+    // helper that can't run at all isn't taken for either answer.
+    if args.first().map(String::as_str) == Some("leftovers") {
+        let left = setup::leftovers();
+        for l in &left {
+            out.line(&format!("- {l}"));
+        }
+        return out.finish(std::process::ExitCode::from(if left.is_empty() { 0 } else { LEFTOVERS }));
     }
 
     resolve_device_arg(&mut args);
@@ -69,7 +82,7 @@ fn main() -> std::process::ExitCode {
             // The audio service restart does not itself start a stream, and audiodg only loads
             // APOs when one is built. Saying so prevents the "it didn't work" report that is
             // really "nothing was playing yet".
-            if !matches!(action, Action::Reset | Action::Detach(_) | Action::UnregisterServer | Action::CloseGate) {
+            if !matches!(action, Action::Repair | Action::Reset | Action::Detach(_) | Action::UnregisterServer | Action::CloseGate) {
                 out.line("Play audio on the endpoint to let Windows load the effect.");
             }
             // A setup command that does not show the result leaves the user to go and check,
@@ -209,6 +222,15 @@ fn print_status(out: &mut Output) {
         }
     }
 
+    if !s.exposed.is_empty() {
+        out.line("");
+        out.line("SECURITY: an earlier version of CAGEq left these devices' settings open to every program:");
+        for id in &s.exposed {
+            out.line(&format!("  {id}"));
+        }
+        out.line(&format!("NEXT: cageq-apo-setup repair - {}", setup::Action::Repair.describe()));
+    }
+
     // What to do next, for the first device that is not ready — a list of facts is not the
     // same as knowing whether anything works.
     out.line("");
@@ -245,9 +267,11 @@ fn usage() -> String {
          attach <n|guid>     attach the effect to one playback endpoint (n from the list)\n  \
          attach <n|guid> efx|mfx\n                             the same, in a slot chosen by hand instead of by the device\n  \
          detach <n|guid>     remove it from one playback endpoint\n  \
+         repair              close device settings an earlier version left open to every program\n  \
+         leftovers           what `reset` would remove (no elevation needed; exit code 10 if anything)\n  \
          reset               remove CAGEq from every device and this machine,\n  \
                              restoring whatever it displaced\n\n\
-         Everything except `status` needs administrator rights, and will ask for them.",
+         Everything except `status` and `leftovers` needs administrator rights, and will ask for them.",
         Action::RegisterServer.describe(),
         Action::UnregisterServer.describe(),
     )

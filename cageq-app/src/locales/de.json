@@ -277,7 +277,10 @@
     "tryNudge": "CAGEq hat eine eigene Audio-Engine — keine Abhängigkeit von Equalizer APO, sauberere Filteränderungen im laufenden Betrieb. Über den Engine-Button oben ausprobieren.",
     "tryNudgeDismiss": "Nicht mehr anzeigen",
     "staleNotice": "CAGEqs eigene Audio-Engine läuft in einer veralteten Version. Über den Engine-Button oben aktualisieren.",
-    "staleDismiss": "Ausblenden"
+    "staleDismiss": "Ausblenden",
+    "exposed": "Sicherheit: Eine frühere Version von CAGEq hat die Windows-Einstellungen eines Audiogeräts für jedes Programm auf diesem PC offen gelassen. Das Reparieren der Berechtigungen schließt die Lücke; dein EQ und der Ton sind davon nicht betroffen.",
+    "repair": "Berechtigungen reparieren",
+    "repairLater": "Später"
   },
 
   "toneGen": {

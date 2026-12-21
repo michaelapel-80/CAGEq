@@ -2247,4 +2247,6 @@ pub fn is_installed() -> bool {
 }
 
 mod dll_acl;
+#[cfg(windows)]
+mod key_access;
 pub mod setup;

@@ -45,6 +45,9 @@ export type ApoSetupStatus = {
   /** Attached in a different effect slot than the one that runs on this device (a combined
    *  Bluetooth device attached in EFX never loads); re-attaching moves it. */
   wrong_slot: string[];
+  /** Devices (attached or not, plugged in or not) whose settings in the registry an earlier
+   *  version left open to every program. The `repair` action closes them. */
+  exposed: string[];
   active_backend_is_apo: boolean;
   /** Command string for the next step, e.g. `"open-gate"` — echoed back to the backend. */
   next_step: string | null;
@@ -205,7 +208,8 @@ export default function ApoSetup({ endpointId, endpointName, sampleRate, eqapoEn
   // Fully done, nothing to show or do — also requires the DLL being current, so a stale-but-
   // active install doesn't read as finished: it re-enters the checklist below instead, with
   // its own explanation, rather than silently keeping the old build running indefinitely.
-  const settled = activeIsApo && !stale;
+  const exposed = status !== null && status.exposed.length > 0;
+  const settled = activeIsApo && !stale && !exposed;
   const engineReason = computeEngineReason(status, eqapoEnabled, endpointId);
   const engineState: "apo" | "eqapo" | "attention" = engineReason === "apo" || engineReason === "eqapo" ? engineReason : "attention";
 
@@ -311,6 +315,9 @@ export default function ApoSetup({ endpointId, endpointName, sampleRate, eqapoEn
                       is currently applied — worth calling out here since the checklist below
                       only tracks CAGEq's own steps and wouldn't otherwise surface that. */}
                   {engineReason === "unattached" && <p className="warn">{t("apoSetup.neitherAttached")}</p>}
+
+                  {/* Comes before every other step, and is unrelated to whether the engine is in use. */}
+                  {exposed && <p className="warn">{t("apoSetup.exposed")}</p>}
 
                   {/* Distinct from "never set up" — an already-attached, working install that
                       just hasn't picked up an app update yet. Shown before the checklist so it
