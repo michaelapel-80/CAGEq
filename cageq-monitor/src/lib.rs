@@ -321,6 +321,11 @@ mod windows_impl {
     const RMS_TAU_SECS: f64 = 0.3;
     /// No frames for at least this long ⇒ the endpoint is idle (report `signal: false`).
     const SILENCE_GAP: Duration = Duration::from_millis(300);
+    /// While capturing the default device because the selected one isn't there: how often to look
+    /// whether it is back.
+    const RETURN_CHECK: Duration = Duration::from_secs(2);
+    /// Largest sample magnitude taken as audio (+120 dBFS) — see `usable_sample`.
+    const MAX_SAMPLE: f32 = 1e6;
     /// Momentary and short-term loudness are put together from blocks this long, each measured once
     /// as it fills up (see [`Loudness`]), so they move in steps of it.
     const LOUDNESS_BLOCK_MS: u32 = 10;
@@ -847,7 +852,7 @@ mod windows_impl {
     fn render_pink(endpoint_id: Option<String>, stop: &AtomicBool) -> Result<(), Box<dyn Error>> {
         initialize_mta().ok()?;
         let enumerator = DeviceEnumerator::new()?;
-        let device = resolve_device(&enumerator, &endpoint_id)?;
+        let (device, _) = resolve_device(&enumerator, &endpoint_id)?;
         let mut audio_client = device.get_iaudioclient()?;
         let mix = audio_client.get_mixformat()?;
         let rate = mix.get_samplespersec();
@@ -918,7 +923,7 @@ mod windows_impl {
 
         initialize_mta().ok()?;
         let enumerator = DeviceEnumerator::new()?;
-        let device = resolve_device(&enumerator, &endpoint_id)?;
+        let (device, _) = resolve_device(&enumerator, &endpoint_id)?;
         let mut audio_client = device.get_iaudioclient()?;
         let mix = audio_client.get_mixformat()?;
         let rate = mix.get_samplespersec();
@@ -1010,7 +1015,7 @@ mod windows_impl {
 
         initialize_mta().ok()?;
         let enumerator = DeviceEnumerator::new()?;
-        let device = resolve_device(&enumerator, &endpoint_id)?;
+        let (device, _) = resolve_device(&enumerator, &endpoint_id)?;
         let mut audio_client = device.get_iaudioclient()?;
         let mix = audio_client.get_mixformat()?;
         let mix_rate = mix.get_samplespersec();
@@ -1265,6 +1270,11 @@ mod windows_impl {
     fn gaussian_power(len: usize, lo: f32, hi: f32) -> GaussianPower {
         let lo = lo.max(0.0);
         let hi = hi.min(len.saturating_sub(1) as f32);
+        // A point above the spectrum's top, on a device running below 40 kHz (a Bluetooth headset
+        // in a call): nothing to weigh, so it reads silence.
+        if lo > hi {
+            return GaussianPower { lo_i: 0, weights: Vec::new(), density_scale: 0.0, raw_scale: 0.0 };
+        }
         let center = (lo + hi) / 2.0;
         let half_width = ((hi - lo) / 2.0) * GAUSSIAN_WIDTH_MULT;
         let sigma = half_width.max(GAUSSIAN_FLOOR_SIGMA_BINS);
@@ -1774,6 +1784,13 @@ mod windows_impl {
             after
         }
 
+        /// Audio is back after a pause during which the endpoint delivered nothing. The samples kept
+        /// from before it are silenced rather than dropped: the first new window still completes on
+        /// time, but no longer brings the old sound back with it.
+        fn restart_after_gap(&mut self) {
+            self.accum.iter_mut().for_each(|s| *s = 0.0);
+        }
+
         /// Fade the stored power toward the floor — called on an emit tick with no fresh audio, so the
         /// spectrum decays during silence instead of freezing at its last values.
         /// Ends in true zero once every bin is under the display's floor (SPEC_FLOOR); nothing
@@ -1891,23 +1908,32 @@ mod windows_impl {
         }
     }
 
-    /// Resolve the app's endpoint id (registry GUID) to a WASAPI render device, else default.
-    fn resolve_device(
-        enumerator: &DeviceEnumerator,
-        endpoint_id: &Option<String>,
-    ) -> Result<Device, Box<dyn Error>> {
-        if let Some(id) = endpoint_id {
-            let want = id.to_ascii_lowercase();
-            for dev in &enumerator.get_device_collection(&Direction::Render)? {
-                let dev = dev?;
-                if let Ok(dev_id) = dev.get_id() {
-                    if dev_id.to_ascii_lowercase().contains(&want) {
-                        return Ok(dev);
-                    }
+    /// The active render device with the app's endpoint id (registry GUID), if it is there.
+    fn find_device(enumerator: &DeviceEnumerator, id: &str) -> Result<Option<Device>, Box<dyn Error>> {
+        let want = id.to_ascii_lowercase();
+        for dev in &enumerator.get_device_collection(&Direction::Render)? {
+            let dev = dev?;
+            if let Ok(dev_id) = dev.get_id() {
+                if dev_id.to_ascii_lowercase().contains(&want) {
+                    return Ok(Some(dev));
                 }
             }
         }
-        Ok(enumerator.get_default_device(&Direction::Render)?)
+        Ok(None)
+    }
+
+    /// Resolve the app's endpoint id to a WASAPI render device, else the default one. Also says
+    /// whether it had to fall back, so the session can move over once the device returns.
+    fn resolve_device(
+        enumerator: &DeviceEnumerator,
+        endpoint_id: &Option<String>,
+    ) -> Result<(Device, bool), Box<dyn Error>> {
+        if let Some(id) = endpoint_id {
+            if let Some(dev) = find_device(enumerator, id)? {
+                return Ok((dev, false));
+            }
+        }
+        Ok((enumerator.get_default_device(&Direction::Render)?, endpoint_id.is_some()))
     }
 
     /// The default render endpoint's id — for the deep-link default check. Own-thread COM init
@@ -2207,6 +2233,17 @@ mod windows_impl {
         }
     }
 
+    /// A captured sample as the analysis can use it. One NaN, infinite or absurdly large value
+    /// (its power overflows) would stay in every running average for good and blank the spectrum,
+    /// RMS and loudness until the stream is reopened, so such a sample counts as silence.
+    fn usable_sample(s: f32) -> f32 {
+        if s.abs() <= MAX_SAMPLE {
+            s
+        } else {
+            0.0
+        }
+    }
+
     /// One capture session: open loopback on the (re-resolved) endpoint at its current mix format
     /// and meter until stopped (returns `Ok`) or the stream errors/invalidates (returns `Err`, so
     /// the supervisor reopens — e.g. after a sample-rate change).
@@ -2229,7 +2266,8 @@ mod windows_impl {
         H: Fn(ScopeUpdate),
     {
         let enumerator = DeviceEnumerator::new()?;
-        let device = resolve_device(&enumerator, endpoint_id)?;
+        let (device, fell_back) = resolve_device(&enumerator, endpoint_id)?;
+        let mut last_return_check = Instant::now();
         let mut audio_client = device.get_iaudioclient()?;
 
         // Capture at the endpoint's shared-mode mix rate/channels (capped — see
@@ -2323,6 +2361,17 @@ mod windows_impl {
         let mut loudness = Loudness::default();
 
         while !stop.load(Ordering::Relaxed) {
+            // On the default device only because the selected one was gone: once it is back, end
+            // this session, and the supervisor opens the right one.
+            if fell_back && last_return_check.elapsed() >= RETURN_CHECK {
+                last_return_check = Instant::now();
+                if let Some(id) = endpoint_id {
+                    if matches!(find_device(&enumerator, id), Ok(Some(_))) {
+                        eprintln!("[cageq-monitor] the selected device is back, switching to it");
+                        break;
+                    }
+                }
+            }
             let before = queue.len();
             let packet = capture.read_from_device_to_deque(&mut queue)?;
             let got_data = queue.len() > before;
@@ -2337,6 +2386,7 @@ mod windows_impl {
                 // rather than ringing on the join (see `restart_after_gap`).
                 if gap >= SILENCE_GAP {
                     tp.restart_after_gap();
+                    spectrum.restart_after_gap();
                 }
                 last_signal = Instant::now();
             }
@@ -2362,7 +2412,7 @@ mod windows_impl {
                         queue.pop_front().unwrap(),
                         queue.pop_front().unwrap(),
                     ];
-                    let s = f32::from_le_bytes(b);
+                    let s = usable_sample(f32::from_le_bytes(b));
                     if c == 0 {
                         ch0 = s;
                         ch1 = s;
@@ -2551,6 +2601,83 @@ mod windows_impl {
     #[cfg(test)]
     mod cheaper_readings {
         use super::*;
+
+        /// A device below 40 kHz has no spectrum at the top of the display; those points read
+        /// silence (building their weights used to panic and end the capture thread).
+        #[test]
+        fn low_device_rates_are_analysed() {
+            for rate in [8_000u32, 16_000, 22_050, 24_000, 32_000, 44_100] {
+                let mut sp = Spectrum::new(rate, BASE_FFT_SIZE);
+                let hz = rate as f32 / 8.0;
+                let tone: Vec<f32> =
+                    (0..4 * rate as usize).map(|i| (i as f32 * std::f32::consts::TAU * hz / rate as f32).sin()).collect();
+                sp.push(&tone);
+                let u = sp.snapshot(true);
+                let loudest = u.peak_db.iter().copied().fold(f32::MIN, f32::max);
+                assert!(loudest.abs() < 1.5, "{rate} Hz: the full-scale tone reads {loudest} dB");
+                assert!(u.db.iter().chain(&u.peak_db).chain(&u.db_raw).all(|v| v.is_finite()), "{rate} Hz");
+                if rate < 40_000 {
+                    assert!(*u.peak_db.last().unwrap() < -80.0, "{rate} Hz: something reads above Nyquist");
+                }
+            }
+        }
+
+        /// What played before a pause doesn't show up again when audio returns.
+        #[test]
+        fn a_pause_leaves_no_old_audio_on_the_spectrum() {
+            for size in [BASE_FFT_SIZE, MAX_FFT_SIZE] {
+                let mut sp = Spectrum::new(48_000, size);
+                let tone: Vec<f32> =
+                    (0..48_000).map(|i| (i as f32 * std::f32::consts::TAU * 1000.0 / 48_000.0).sin()).collect();
+                sp.push(&tone);
+                while !sp.idle_done {
+                    sp.decay_idle();
+                }
+                sp.restart_after_gap();
+                let (mut steps, mut loudest) = (0, f32::MIN);
+                for _ in 0..100 {
+                    if sp.push(&[0.0; 480]).is_some() {
+                        steps += 1;
+                        loudest = sp.snapshot(true).peak_db.iter().copied().fold(loudest, f32::max);
+                    }
+                }
+                assert!(steps > 10, "size {size}: the analysis stalled");
+                assert!(loudest < -100.0, "size {size}: the old tone came back at {loudest} dB");
+            }
+        }
+
+        /// A selected device that isn't there gives the default one, and says so; that is what makes
+        /// the session look out for its return. Skips on a machine without an audio output.
+        #[test]
+        fn a_missing_device_falls_back_and_says_so() {
+            let Some(default) = default_render_id() else { return };
+            let enumerator = DeviceEnumerator::new().unwrap();
+            let (dev, fell_back) = resolve_device(&enumerator, &Some("{no-such-endpoint}".into())).unwrap();
+            assert!(fell_back);
+            assert_eq!(dev.get_id().unwrap(), default);
+
+            let (dev, fell_back) = resolve_device(&enumerator, &Some(default.clone())).unwrap();
+            assert!(!fell_back);
+            assert_eq!(dev.get_id().unwrap(), default);
+
+            // Following the default on purpose is not a fallback.
+            assert!(!resolve_device(&enumerator, &None).unwrap().1);
+        }
+
+        /// One bad sample costs that sample, not the readouts.
+        #[test]
+        fn a_bad_sample_does_not_stick() {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+                assert_eq!(usable_sample(bad), 0.0);
+                let mut audio: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.2).sin()).collect();
+                audio[100] = bad;
+                let audio: Vec<f32> = audio.into_iter().map(usable_sample).collect();
+                let mut sp = Spectrum::new(48_000, BASE_FFT_SIZE);
+                sp.push(&audio);
+                assert!(sp.avg_power.iter().all(|p| p.is_finite()));
+            }
+            assert_eq!(usable_sample(-3.5), -3.5);
+        }
 
         /// The vectorisable sum is the plain one, at every length around a multiple of its lanes.
         #[test]
