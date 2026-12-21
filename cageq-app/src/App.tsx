@@ -913,6 +913,7 @@ function App() {
   // Gate resume-persistence until the initial restore has run, so we don't overwrite the
   // saved session with fresh defaults on the very first render.
   const [restored, setRestored] = useState(false);
+  const [libraryRead, setLibraryRead] = useState(false); // the saved presets have been read
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   // Fit-to-window scaling (appZoom.ts): on every window resize, and again when the layout's height
@@ -989,13 +990,21 @@ function App() {
 
     (async () => {
       try {
+        // First, and on its own: the presets don't depend on the backend having started, and must
+        // not be saved again (as an empty library) if anything below fails.
+        const lib = await invoke<Parameters<typeof normalizeLibrary>[0]>("get_library");
+        if (lib) setLibrary(normalizeLibrary(lib));
+        setLibraryRead(true);
+      } catch (e) {
+        setError(String(e));
+      }
+      let sessionRead = false; // the saved session is in this component's state
+      try {
         setStatus(await invoke<Status>("status"));
         setLoudness(await invoke<LoudnessSettings>("get_loudness"));
         setModelState(await invoke<ResponseModelState>("get_response_model"));
         setConfirmFinalVolume(await invoke<boolean>("get_confirm_final_volume"));
         setApoNudgeDismissed(await invoke<boolean>("get_apo_nudge_dismissed"));
-        const lib = await invoke<Parameters<typeof normalizeLibrary>[0]>("get_library");
-        if (lib) setLibrary(normalizeLibrary(lib));
         // Local WASAPI enumeration (`list_render_devices`), not a sidecar call — safe to await
         // directly rather than folding into `catalogue` above.
         const dev = await invoke<AudioDevice[]>("list_devices");
@@ -1014,7 +1023,6 @@ function App() {
         // Last session's output isn't in the active list (e.g. unplugged) but others are, so we
         // silently fell back to `useDev` — flag it so the user knows their device is missing.
         if (resume?.deviceId && !rdev && useDev) setResumeDeviceMissing(true);
-        if (useDev) await invoke("set_device", { device: useDev.eqapo_pattern });
 
         const activeSlotName = resume?.activeSlot ?? "A";
         const activeInp = resume && resume.activeSlot !== "Dry" ? resume.slots?.[resume.activeSlot] : null;
@@ -1035,8 +1043,12 @@ function App() {
           A: cached.A && !hasLegacyTilt(cached.A.filters) ? cached.A : null,
           B: cached.B && !hasLegacyTilt(cached.B.filters) ? cached.B : null,
         };
+        if (fits && useDev) setSlotFits({ A: fits.A ?? null, B: fits.B ?? null });
+        // Everything the resume blob holds is back in state: from here on saving it loses nothing,
+        // whatever fails below.
+        sessionRead = true;
+        if (useDev) await invoke("set_device", { device: useDev.eqapo_pattern });
         if (fits && useDev) {
-          setSlotFits({ A: fits.A ?? null, B: fits.B ?? null });
           for (const s of ["A", "B"] as const) {
             const f = fits[s];
             if (!f) continue;
@@ -1121,7 +1133,9 @@ function App() {
       } catch (e) {
         setError(String(e));
       } finally {
-        setRestored(true); // from here on, session changes persist to the resume blob
+        // From here on, session changes persist to the resume blob — unless it was never read, when
+        // saving would replace it with this launch's empty defaults.
+        setRestored(sessionRead);
         setLoading(false);
       }
     })();
@@ -1146,14 +1160,14 @@ function App() {
   }, [restored, activeSlot, deviceId, slotInputs, slotFits, activeStage, slotPreset]);
 
   // Persist the preset library (saved presets + filter templates) on change, same
-  // debounce + `restored` gate as the resume blob.
+  // debounce as the resume blob, gated on having read it.
   useEffect(() => {
-    if (!restored) return;
+    if (!libraryRead) return;
     const id = window.setTimeout(() => {
       invoke("set_library", { library }).catch(() => {});
     }, 400);
     return () => window.clearTimeout(id);
-  }, [restored, library]);
+  }, [libraryRead, library]);
 
   // Poll status so the fail-safe banner reflects live watchdog health (trip/recover). Skips the
   // state update (and so the re-render) when the poll comes back identical to what's already
@@ -2471,6 +2485,8 @@ function App() {
   // (blind-comparison shortcuts).
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      // The self-test compares two recordings: a switch or an undo in between would spoil it.
+      if (selfTest?.phase === "running") return;
       const el = document.activeElement as HTMLElement | null;
       // Undo/redo first, and only blocked by a genuine *text-editing* field (so its native
       // text-undo wins). A range fader keeps focus after a drag but isn't text — undo must still
@@ -2492,12 +2508,13 @@ function App() {
       }
       // Plain-letter slot/loudness shortcuts: not Ctrl+A and the like, and suppressed whenever any
       // form field has focus.
-      if (mod || e.altKey) return;
+      if (mod || e.altKey || e.shiftKey) return;
       if (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return;
-      if (e.key === "a") switchSlot("A");
-      else if (e.key === "s") switchSlot("B");
-      else if (e.key === "d") switchSlot("Dry");
-      else if (e.key === "w" && loudness)
+      // `k`, not `e.key`: that is a capital letter while Caps Lock is on.
+      if (k === "a") switchSlot("A");
+      else if (k === "s") switchSlot("B");
+      else if (k === "d") switchSlot("Dry");
+      else if (k === "w" && loudness)
         requestLoudness({ ...loudness, mode: loudness.mode === "Comparison" ? "FinalVolume" : "Comparison" });
     }
     window.addEventListener("keydown", onKey);

@@ -372,8 +372,8 @@ fn get_selection() -> Selection {
 /// The resume blob (active slot, device, per-slot inputs) saved last session, or
 /// `null` on a clean install. The frontend owns its shape; we return it verbatim.
 #[tauri::command]
-fn get_resume() -> Option<Value> {
-    load_settings().resume
+fn get_resume() -> Result<Option<Value>, String> {
+    read_settings(&settings_path()).map(|s| s.resume).map_err(settings_error)
 }
 
 /// Persist the resume blob. Called by the frontend whenever the editable session
@@ -387,8 +387,8 @@ fn set_resume(resume: Value) {
 /// run, or `null` on a clean install. Like the resume blob, an opaque UI-owned shape the
 /// backend stores and returns verbatim.
 #[tauri::command]
-fn get_library() -> Option<Value> {
-    load_settings().library
+fn get_library() -> Result<Option<Value>, String> {
+    read_settings(&settings_path()).map(|s| s.library).map_err(settings_error)
 }
 
 /// Persist the preset library. Called by the frontend whenever the user saves or
@@ -543,7 +543,10 @@ fn seed_slot(
 /// the cache is the whole point). No write and no slot change, so it can never race with
 /// a user edit. `device` is no longer needed here — the fit cache isn't keyed on it (see
 /// `Core::warm_fit`) — kept as a command parameter so the frontend call site is unchanged.
-#[tauri::command]
+///
+/// `async`, like everything here that may download: a plain command runs on the main thread and
+/// freezes every window for as long as it takes.
+#[tauri::command(async)]
 fn warm_fit(device: String, headphone: String, target: Option<String>, state: State<Backend>) -> Result<(), String> {
     let _ = device;
     match state.inner() {
@@ -650,7 +653,8 @@ fn apply_result(applied: Applied, eq: &Arc<dyn EqBackend>) -> ApplyResult {
 }
 
 /// The AutoEq headphone catalogue (built and cached by `cageq-catalog`). Relayed as-is.
-#[tauri::command]
+/// `async`: downloads on the first run (see `warm_fit`).
+#[tauri::command(async)]
 fn list_headphones(state: State<Backend>) -> Result<Value, String> {
     match state.inner() {
         Backend::Failed(e) => Err(e.clone()),
@@ -1348,7 +1352,8 @@ fn open_uri(_uri: &str) -> Result<(), String> {
 /// The raw headphone measurement + target curves (centered, shared dBr reference) for the
 /// nerd overlays. Measurement/target-only, so it's fetched on its own rather than
 /// threaded through the apply/slot pipeline. Relayed as-is (`{ raw_curve, target_curve }`).
-#[tauri::command]
+/// `async`: downloads a curve not cached yet (see `warm_fit`).
+#[tauri::command(async)]
 fn measurement_curves(headphone: String, target: Option<String>, state: State<Backend>) -> Result<Value, String> {
     match state.inner() {
         Backend::Failed(e) => Err(e.clone()),
@@ -1383,8 +1388,8 @@ fn export_eq_fit(filters: Vec<Filter>, band_count: u32, band_model: Option<Respo
     }
 }
 
-/// The AutoEq target curves. Relayed as-is.
-#[tauri::command]
+/// The AutoEq target curves. Relayed as-is. `async`: downloads on the first run (see `warm_fit`).
+#[tauri::command(async)]
 fn list_targets(state: State<Backend>) -> Result<Value, String> {
     match state.inner() {
         Backend::Failed(e) => Err(e.clone()),
@@ -1651,7 +1656,28 @@ fn load_settings() -> AppSettings {
 }
 
 fn load_settings_from(path: &Path) -> AppSettings {
-    try_load_settings(path).unwrap_or_default()
+    read_settings(path).unwrap_or_default()
+}
+
+/// [`try_load_settings`], trying again for a moment when the file can't be read: a virus scanner
+/// or a backup may hold it just then.
+fn read_settings(path: &Path) -> std::io::Result<AppSettings> {
+    for _ in 0..4 {
+        if let Ok(settings) = try_load_settings(path) {
+            return Ok(settings);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    try_load_settings(path)
+}
+
+/// Why the saved session or presets could not be handed to the UI. An error rather than "there
+/// are none", which the UI would take for a clean install and save over.
+fn settings_error(e: std::io::Error) -> String {
+    format!(
+        "could not read the saved settings ({}): {e}. Changes are not saved until CAGEq is restarted.",
+        settings_path().display()
+    )
 }
 
 /// The settings at `path`: defaults when there is no file, and an error when there is one
@@ -1721,7 +1747,7 @@ fn update_settings(edit: impl FnOnce(&mut AppSettings)) {
 /// is left alone: saving over it would replace everything in it with this one edit on defaults.
 fn update_settings_at(path: &Path, edit: impl FnOnce(&mut AppSettings)) {
     let _guard = SETTINGS_LOCK.lock().unwrap();
-    let Ok(mut s) = try_load_settings(path) else { return };
+    let Ok(mut s) = read_settings(path) else { return };
     edit(&mut s);
     let _ = save_settings_to(path, &s);
 }
@@ -2283,6 +2309,8 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         update_settings_at(&path, |s| s.confirm_final_volume = false);
         assert!(path.is_dir(), "nothing may have been written in its place");
+        // And the UI hears that it can't be read, not that nothing is saved.
+        assert!(read_settings(&path).is_err());
         let _ = std::fs::remove_dir_all(&path);
     }
 

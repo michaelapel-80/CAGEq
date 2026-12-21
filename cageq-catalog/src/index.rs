@@ -46,7 +46,10 @@ fn cached_index<T: Serialize + for<'de> Deserialize<'de>>(cache_file: &str, refr
         return Ok(cached);
     }
     let value = build()?;
-    std::fs::write(&path, serde_json::to_string(&value)?)?;
+    // A cache that can't be written costs only the caching (see `write_cache`).
+    if let Err(e) = crate::write_cache(&path, serde_json::to_string(&value)?.as_bytes()) {
+        eprintln!("[cageq-catalog] could not cache {cache_file}: {e}");
+    }
     Ok(value)
 }
 
