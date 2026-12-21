@@ -663,6 +663,7 @@ pub fn live_channel_status(_endpoint_id: &str) -> LiveChannelStatus {
 /// not by the app.
 #[cfg(windows)]
 pub fn perform(action: &Action) -> Result<(), SetupError> {
+    close_open_fx_keys();
     match action {
         Action::RegisterServer => secure_config_dir().and_then(|()| regsvr32(false)),
         Action::UnregisterServer => {
@@ -672,10 +673,23 @@ pub fn perform(action: &Action) -> Result<(), SetupError> {
             // references to CAGEq forever and the next register looks like it did nothing.
             // Making the user detach by hand first was busywork for something only this code
             // knows the full list for.
-            for id in status().attached {
-                detach(&id)?;
+            //
+            // One endpoint that won't let go (a stale entry of a device long gone) doesn't keep
+            // the rest from being removed; it is reported at the end.
+            let problems: Vec<String> = status()
+                .attached
+                .iter()
+                .filter_map(|id| detach(id).err().map(|e| format!("{id}: {e}")))
+                .collect();
+            regsvr32(true)?;
+            if problems.is_empty() {
+                Ok(())
+            } else {
+                Err(SetupError::HelperSaid(format!(
+                    "the effect is unregistered, but could not be detached everywhere:\n  {}",
+                    problems.join("\n  ")
+                )))
             }
-            regsvr32(true)
         }
         Action::OpenGate => set_gate(true),
         Action::CloseGate => set_gate(false),
@@ -709,16 +723,16 @@ fn regsvr32(unregister: bool) -> Result<(), SetupError> {
     with_audio_stopped(stop_audio, || register_with_audio_stopped(unregister), start_audio)
 }
 
-/// Run `body` between `stop` and `start`, and run `start` whether `body` succeeded or not. The
-/// body's error wins over a failure to restart, since it is the one that explains what went
+/// Run `body` between `stop` and `start`, and run `start` whatever happened before it — also
+/// when `stop` failed (the body is skipped then), since a service that is slow to stop may still
+/// go down a moment later. The earliest error wins, since it is the one that explains what went
 /// wrong.
 fn with_audio_stopped<T, E>(
     stop: impl FnOnce() -> Result<(), E>,
     body: impl FnOnce() -> Result<T, E>,
     start: impl FnOnce() -> Result<(), E>,
 ) -> Result<T, E> {
-    stop()?;
-    let result = body();
+    let result = stop().and_then(|()| body());
     let started = start();
     let value = result?;
     started.map(|()| value)
@@ -826,13 +840,14 @@ fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Build the security descriptor [`CONFIG_DIR_SDDL`] describes. `None` if the string itself
-/// fails to parse — checked by its own test, but kept as a real runtime path rather than an
-/// `unwrap`, since a Win32 SDDL parser is not something to trust blindly from Rust.
+/// Build the security descriptor `sddl` describes; free it with `LocalFree`. `None` if the string
+/// itself fails to parse — checked by a test for [`CONFIG_DIR_SDDL`], but kept as a real runtime
+/// path rather than an `unwrap`, since a Win32 SDDL parser is not something to trust blindly from
+/// Rust.
 #[cfg(windows)]
-fn config_dir_security_descriptor() -> Option<SdHandle> {
+fn security_descriptor(sddl: &str) -> Option<SdHandle> {
     const SDDL_REVISION_1: u32 = 1;
-    let sddl = wide(CONFIG_DIR_SDDL);
+    let sddl = wide(sddl);
     let mut psd: SdHandle = std::ptr::null_mut();
     // SAFETY: `sddl` is NUL-terminated; the callee writes at most one pointer to `psd`.
     let ok = unsafe {
@@ -867,7 +882,7 @@ fn secure_config_dir() -> Result<(), SetupError> {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
-    let Some(psd) = config_dir_security_descriptor() else {
+    let Some(psd) = security_descriptor(CONFIG_DIR_SDDL) else {
         return Err(SetupError::Win32(
             "build the config directory's security descriptor",
             std::io::Error::last_os_error(),
@@ -914,7 +929,7 @@ fn set_gate(open: bool) -> Result<(), SetupError> {
     } else {
         // Deleted rather than set to 0, so the machine is left as it was found rather than
         // carrying a value CAGEq invented.
-        let _ = key.delete_value(DG_VALUE);
+        delete_if_present(&key, DG_VALUE).map_err(|e| SetupError::Win32("clear DisableProtectedAudioDG", e))?;
     }
     restart_audio()
 }
@@ -926,6 +941,57 @@ fn fx_key(endpoint_id: &str) -> Result<String, SetupError> {
     Ok(format!(r"{RENDER_KEY}\{id}\FxProperties"))
 }
 
+
+/// Delete a registry value; one that isn't there is already as wanted.
+#[cfg(windows)]
+fn delete_if_present(key: &winreg::RegKey, name: &str) -> std::io::Result<()> {
+    match key.delete_value(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Open an endpoint's effects key for changing it. Current Windows lets an administrator write
+/// there as it is; where it doesn't, take the key over first (see [`take_ownership`]).
+#[cfg(windows)]
+fn open_fx(endpoint_id: &str, path: &str) -> Result<winreg::RegKey, SetupError> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
+    let open = || {
+        winreg::RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE)
+    };
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match open() {
+        Ok(fx) => Ok(fx),
+        Err(e) if gone(&e) => Err(SetupError::NoSuchEndpoint(endpoint_id.to_string())),
+        Err(_) => {
+            take_ownership(path)?;
+            open().map_err(|e| SetupError::Win32("open the endpoint's effects key", e))
+        }
+    }
+}
+
+/// Put the effects CAGEq displaced on `endpoint_id` back into their slots. Returns how many were
+/// restored and what went wrong; the record is forgotten only once all of it is back.
+#[cfg(windows)]
+fn restore_displaced(endpoint_id: &str, fx: &winreg::RegKey) -> (usize, Vec<String>) {
+    let Some(record) = displaced_effect(endpoint_id) else { return (0, Vec::new()) };
+    let mut restored = 0;
+    let mut problems = Vec::new();
+    for entry in record.split(',') {
+        let Some((s, clsid)) = entry.split_once('=') else { continue };
+        if !ALL_SLOTS.contains(&s) || clsid.trim().is_empty() {
+            continue;
+        }
+        match fx.set_value(format!("{FX_CLSID_PROP},{s}"), &clsid.trim().to_string()) {
+            Ok(()) => restored += 1,
+            Err(e) => problems.push(format!("could not restore the effect in slot {s}: {e}")),
+        }
+    }
+    if problems.is_empty() {
+        forget_displaced(endpoint_id);
+    }
+    (restored, problems)
+}
 
 /// Record what CAGEq displaced on `endpoint_id`, added to whatever an earlier attach recorded
 /// there (see [`merge_displaced`]).
@@ -1092,19 +1158,9 @@ pub fn is_combined_bluetooth(_endpoint_id: &str) -> bool {
 /// Attach to `endpoint_id`, in `forced` if given and otherwise in the endpoint's own slot.
 #[cfg(windows)]
 fn attach(endpoint_id: &str, forced: Option<FxSlot>) -> Result<(), SetupError> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
-
     let target = forced.unwrap_or_else(|| FxSlot::for_endpoint(is_combined_bluetooth(endpoint_id)));
     let path = fx_key(endpoint_id)?;
-    // MMDevices is owned by TrustedInstaller, so even an administrator cannot write here
-    // until ownership is taken — see `take_ownership`.
-    take_ownership(&path)?;
-
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let fx = hklm
-        .open_subkey_with_flags(&path, KEY_QUERY_VALUE | KEY_SET_VALUE)
-        .map_err(|_| SetupError::NoSuchEndpoint(endpoint_id.to_string()))?;
+    let fx = open_fx(endpoint_id, &path)?;
 
     // Take over every effect slot, remembering what was in each.
     //
@@ -1117,6 +1173,7 @@ fn attach(endpoint_id: &str, forced: Option<FxSlot>) -> Result<(), SetupError> {
     // for as long as CAGEq is attached, not a deletion. Our own CLSID in a slot other than the
     // target (an earlier attach in the other slot) is simply removed: two copies would both run.
     let mut displaced: Vec<String> = Vec::new();
+    let mut to_clear: Vec<String> = Vec::new();
     for slot in ALL_SLOTS {
         let name = format!("{FX_CLSID_PROP},{slot}");
         let Ok(existing) = fx.get_value::<String, _>(&name) else { continue };
@@ -1124,19 +1181,19 @@ fn attach(endpoint_id: &str, forced: Option<FxSlot>) -> Result<(), SetupError> {
         if existing.is_empty() {
             continue;
         }
-        if existing.eq_ignore_ascii_case(CLSID) {
-            if slot != target.index() {
-                let _ = fx.delete_value(&name);
-            }
-            continue;
+        if !existing.eq_ignore_ascii_case(CLSID) {
+            displaced.push(format!("{slot}={existing}"));
         }
-        displaced.push(format!("{slot}={existing}"));
         if slot != target.index() {
-            let _ = fx.delete_value(&name);
+            to_clear.push(name);
         }
     }
     if !displaced.is_empty() {
         remember_displaced(endpoint_id, &displaced.join(","))?;
+    }
+    // A slot that won't clear is an error, not a shrug: whatever stays in it filters the audio too.
+    for name in to_clear {
+        fx.delete_value(&name).map_err(|e| SetupError::Win32("clear an effect slot", e))?;
     }
 
     // Three values, not one. Missing any of them makes Windows skip the APO with no error
@@ -1157,7 +1214,8 @@ fn attach(endpoint_id: &str, forced: Option<FxSlot>) -> Result<(), SetupError> {
     // that had deliberately disabled them.
     if let Ok(existing) = fx.get_raw_value(FX_DISABLE_SYSFX) {
         remember_disabled_sysfx(endpoint_id, &existing)?;
-        let _ = fx.delete_value(FX_DISABLE_SYSFX);
+        fx.delete_value(FX_DISABLE_SYSFX)
+            .map_err(|e| SetupError::Win32("re-enable the endpoint's effects", e))?;
     }
 
     // No restart here: `perform` does it once, so unregistering several endpoints does not
@@ -1167,15 +1225,8 @@ fn attach(endpoint_id: &str, forced: Option<FxSlot>) -> Result<(), SetupError> {
 
 #[cfg(windows)]
 fn detach(endpoint_id: &str) -> Result<(), SetupError> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
-
     let path = fx_key(endpoint_id)?;
-    take_ownership(&path)?;
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let fx = hklm
-        .open_subkey_with_flags(&path, KEY_QUERY_VALUE | KEY_SET_VALUE)
-        .map_err(|_| SetupError::NoSuchEndpoint(endpoint_id.to_string()))?;
+    let fx = open_fx(endpoint_id, &path)?;
 
     // Only our own slot value is removed. The processing-modes declaration is left alone:
     // it is not ours specifically, another APO in that slot needs it, and removing something
@@ -1186,19 +1237,12 @@ fn detach(endpoint_id: &str) -> Result<(), SetupError> {
     for slot in OUR_SLOTS {
         let name = format!("{FX_CLSID_PROP},{}", slot.index());
         if fx.get_value::<String, _>(&name).is_ok_and(|v| v.trim().eq_ignore_ascii_case(CLSID)) {
-            let _ = fx.delete_value(&name);
+            fx.delete_value(&name).map_err(|e| SetupError::Win32("clear CAGEq's effect slot", e))?;
         }
     }
-    if let Some(record) = displaced_effect(endpoint_id) {
-        for entry in record.split(',') {
-            let Some((s, clsid)) = entry.split_once('=') else { continue };
-            if !ALL_SLOTS.contains(&s) || clsid.trim().is_empty() {
-                continue;
-            }
-            fx.set_value(format!("{FX_CLSID_PROP},{s}"), &clsid.trim().to_string())
-                .map_err(|e| SetupError::Win32("restore a displaced effect", e))?;
-        }
-        forget_displaced(endpoint_id);
+    let (_, problems) = restore_displaced(endpoint_id, &fx);
+    if !problems.is_empty() {
+        return Err(SetupError::HelperSaid(problems.join("; ")));
     }
     // Put the disabled-sysfx flag back exactly as found, if attach ever removed one.
     if let Some(value) = disabled_sysfx(endpoint_id) {
@@ -1217,25 +1261,97 @@ fn detach(endpoint_id: &str) -> Result<(), SetupError> {
 /// detach, unregister, restart, retry.
 #[cfg(windows)]
 fn stop_audio() -> Result<(), SetupError> {
-    use std::process::Command;
-    // Failure is not fatal: the service may already be stopped, which is the state we want.
-    let _ = Command::new("net")
+    // `net`'s own verdict says little: it also fails when the service was stopped already, which
+    // is the state we want. What the service is doing afterwards is what counts.
+    let _ = std::process::Command::new("net")
         .args(["stop", "audiosrv", "/y"])
         .status()
         .map_err(|e| SetupError::Win32("stop audiosrv", e))?;
-    Ok(())
+    if audio_service_reaches(SERVICE_STOPPED) {
+        Ok(())
+    } else {
+        Err(SetupError::HelperSaid("the Windows audio service would not stop".into()))
+    }
+}
+
+#[cfg(windows)]
+const SERVICE_STOPPED: u32 = 1;
+#[cfg(windows)]
+const SERVICE_RUNNING: u32 = 4;
+
+/// Wait up to ten seconds for the audio service to be in `wanted` state. `true` too when its state
+/// can't be read: not knowing is no reason to call the step failed.
+#[cfg(windows)]
+fn audio_service_reaches(wanted: u32) -> bool {
+    for _ in 0..40 {
+        match audio_service_state() {
+            Some(state) if state != wanted => std::thread::sleep(std::time::Duration::from_millis(250)),
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// The audio service's current state (`SERVICE_*`), asked of the service manager rather than read
+/// from a tool's output, which is translated on a localized Windows.
+#[cfg(windows)]
+fn audio_service_state() -> Option<u32> {
+    type Handle = *mut std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatus {
+        service_type: u32,
+        current_state: u32,
+        controls_accepted: u32,
+        win32_exit_code: u32,
+        service_specific_exit_code: u32,
+        check_point: u32,
+        wait_hint: u32,
+    }
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenSCManagerW(machine: *const u16, database: *const u16, access: u32) -> Handle;
+        fn OpenServiceW(manager: Handle, name: *const u16, access: u32) -> Handle;
+        fn QueryServiceStatus(service: Handle, status: *mut ServiceStatus) -> i32;
+        fn CloseServiceHandle(handle: Handle) -> i32;
+    }
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+
+    let name = wide("audiosrv");
+    let mut status = ServiceStatus::default();
+    // SAFETY: `name` is NUL-terminated, `status` has the documented layout, and every handle
+    // opened here is closed here.
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return None;
+        }
+        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let ok = !service.is_null() && QueryServiceStatus(service, &mut status) != 0;
+        if !service.is_null() {
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(manager);
+        ok.then_some(status.current_state)
+    }
 }
 
 /// Start the audio service again. APOs are loaded when a stream's graph is built, so nothing
 /// takes effect until this happens *and* something plays.
 #[cfg(windows)]
 fn start_audio() -> Result<(), SetupError> {
-    use std::process::Command;
-    Command::new("net")
+    let _ = std::process::Command::new("net")
         .args(["start", "audiosrv"])
         .status()
         .map_err(|e| SetupError::Win32("start audiosrv", e))?;
-    Ok(())
+    if audio_service_reaches(SERVICE_RUNNING) {
+        Ok(())
+    } else {
+        Err(SetupError::HelperSaid(
+            "the Windows audio service did not start again - restart Windows if there is no sound".into(),
+        ))
+    }
 }
 
 
@@ -1245,12 +1361,16 @@ fn start_audio() -> Result<(), SetupError> {
 /// the point of a reset is to work when the state is already wrong, and a reset that only
 /// undoes what it expected to find is no use precisely when it is needed.
 #[cfg(windows)]
-#[cfg(windows)]
 fn reset() -> Result<(), SetupError> {
-    use winreg::RegKey;
-    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE};
+    with_audio_stopped(stop_audio, reset_with_audio_stopped, start_audio)
+}
 
-    stop_audio()?;
+/// [`reset`]'s steps, while the audio service is down.
+#[cfg(windows)]
+fn reset_with_audio_stopped() -> Result<(), SetupError> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let mut cleared = 0usize;
     let mut restored = 0usize;
@@ -1289,13 +1409,7 @@ fn reset() -> Result<(), SetupError> {
             name: String,
         }
         let d = Endpoint { id, name };
-        // Ownership may already be ours, but a reset has to work on an endpoint it never
-        // successfully attached to.
-        if let Err(e) = take_ownership(&path) {
-            problems.push(format!("{}: could not take ownership: {e}", d.name));
-            continue;
-        }
-        let fx = match hklm.open_subkey_with_flags(&path, KEY_QUERY_VALUE | KEY_SET_VALUE) {
+        let fx = match open_fx(&d.id, &path) {
             Ok(fx) => fx,
             Err(e) => {
                 problems.push(format!("{}: could not open FxProperties for writing: {e}", d.name));
@@ -1317,19 +1431,9 @@ fn reset() -> Result<(), SetupError> {
             }
         }
 
-        if let Some(record) = displaced_effect(&d.id) {
-            for entry in record.split(',') {
-                let Some((s, clsid)) = entry.split_once('=') else { continue };
-                if !ALL_SLOTS.contains(&s) || clsid.trim().is_empty() {
-                    continue;
-                }
-                match fx.set_value(format!("{FX_CLSID_PROP},{s}"), &clsid.trim().to_string()) {
-                    Ok(()) => restored += 1,
-                    Err(e) => problems.push(format!("{}: could not restore slot {s}: {e}", d.name)),
-                }
-            }
-            forget_displaced(&d.id);
-        }
+        let (back, failed) = restore_displaced(&d.id, &fx);
+        restored += back;
+        problems.extend(failed.into_iter().map(|p| format!("{}: {p}", d.name)));
         // And the disabled-system-effects flag, exactly as found, as detach puts it back.
         if let Some(value) = disabled_sysfx(&d.id) {
             match fx.set_raw_value(FX_DISABLE_SYSFX, &value) {
@@ -1343,40 +1447,40 @@ fn reset() -> Result<(), SetupError> {
     // leave the rest behind.
     let installed = installed_dll();
     if installed.exists() {
-        let _ = std::process::Command::new("regsvr32")
-            .args(["/s", "/u"])
-            .arg(&installed)
-            .status();
+        match std::process::Command::new("regsvr32").args(["/s", "/u"]).arg(&installed).status() {
+            Ok(s) if s.success() => {}
+            Ok(s) => problems.push(format!("regsvr32 could not unregister the effect (code {})", s.code().unwrap_or(-1))),
+            Err(e) => problems.push(format!("could not run regsvr32: {e}")),
+        }
         if let Err(e) = std::fs::remove_file(&installed) {
             problems.push(format!("could not delete {}: {e}", installed.display()));
         }
     }
-    start_audio()?;
+    // Describes a DLL that is gone; harmless if it stays.
+    let _ = std::fs::remove_file(installed_version_path());
 
     if !problems.is_empty() {
         // Every detail goes into the ERROR, not to stdout. When the helper self-elevates it
         // has no console, and only text carried back through the log reaches the caller —
         // printing the problems would discard exactly the information needed.
         return Err(SetupError::HelperSaid(format!(
-            "reset incomplete - cleared {cleared} slot(s), restored {restored}, but:
-  {}",
-            problems.join("
-  "),
+            "reset incomplete - cleared {cleared} slot(s), restored {restored}, but:\n  {}",
+            problems.join("\n  "),
         )));
     }
     Ok(())
 }
 #[cfg(windows)]
 fn restart_audio() -> Result<(), SetupError> {
-    stop_audio()?;
-    start_audio()
+    with_audio_stopped(stop_audio, || Ok(()), start_audio)
 }
 
 // ---------------------------------------------------------------------------
 // Taking ownership of a TrustedInstaller-owned registry key
 // ---------------------------------------------------------------------------
 
-/// Make the local Administrators group the owner of `key_path`, then grant it full control.
+/// Make the local Administrators group the owner of `key_path`, then grant it full control, on
+/// top of the access the key inherits.
 ///
 /// `MMDevices` is owned by TrustedInstaller and its DACL does not grant administrators write
 /// access, so elevation alone is not enough — an admin has to take ownership first, which
@@ -1393,7 +1497,6 @@ fn take_ownership(key_path: &str) -> Result<(), SetupError> {
     const SE_PRIVILEGE_ENABLED: u32 = 0x0002;
     const SE_REGISTRY_KEY: u32 = 4;
     const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
-    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
     const ERROR_SUCCESS: u32 = 0;
 
@@ -1454,10 +1557,6 @@ fn take_ownership(key_path: &str) -> Result<(), SetupError> {
         fn CloseHandle(h: Handle) -> i32;
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
     // 1. Enable SeTakeOwnershipPrivilege on this process.
     let mut token: Handle = std::ptr::null_mut();
     // SAFETY: `token` receives a handle we close below.
@@ -1514,7 +1613,7 @@ fn take_ownership(key_path: &str) -> Result<(), SetupError> {
         return Err(SetupError::Win32("CreateWellKnownSid", Error::last_os_error()));
     }
 
-    let mut object = wide(&format!(r"MACHINE\{key_path}"));
+    let mut object = wide(format!(r"MACHINE\{key_path}"));
     // SAFETY: NUL-terminated name; only OWNER is being set, so the ACL pointers stay null.
     let rc = unsafe {
         SetNamedSecurityInfoW(
@@ -1534,29 +1633,119 @@ fn take_ownership(key_path: &str) -> Result<(), SetupError> {
         ));
     }
 
-    // 3. Owning the key grants WRITE_DAC implicitly, but not write access to its *values* —
-    // so hand the DACL back to inheritance, which is what restores administrator write here
-    // without inventing an ACL of our own.
+    // 3. Owning the key grants WRITE_DAC implicitly, but not write access to its *values*.
+    set_key_access(&format!(r"MACHINE\{key_path}"), "D:(A;CI;KA;;;BA)")
+}
+
+/// Give a registry key (`MACHINE\...`) the access `sddl` lists plus everything it inherits from its
+/// parent.
+#[cfg(windows)]
+fn set_key_access(object: &str, sddl: &str) -> Result<(), SetupError> {
+    use std::io::Error;
+    const SE_REGISTRY_KEY: u32 = 4;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const UNPROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
-    // SAFETY: as above; a null DACL pointer with UNPROTECTED means "re-inherit".
-    let rc = unsafe {
-        SetNamedSecurityInfoW(
-            object.as_mut_ptr(),
-            SE_REGISTRY_KEY,
-            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetSecurityDescriptorDacl(sd: SdHandle, present: *mut i32, dacl: *mut SdHandle, defaulted: *mut i32) -> i32;
+        fn SetNamedSecurityInfoW(
+            object_name: *mut u16,
+            object_type: u32,
+            security_info: u32,
+            owner: SdHandle,
+            group: SdHandle,
+            dacl: SdHandle,
+            sacl: SdHandle,
+        ) -> u32;
+    }
+
+    let Some(psd) = security_descriptor(sddl) else {
+        return Err(SetupError::Win32("build the registry key's permissions", Error::last_os_error()));
     };
-    if rc != ERROR_SUCCESS {
-        return Err(SetupError::Win32(
-            "SetNamedSecurityInfo (dacl)",
-            Error::from_raw_os_error(rc as i32),
-        ));
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: SdHandle = std::ptr::null_mut();
+    let null = std::ptr::null_mut();
+    let mut name = wide(object);
+    // SAFETY: `psd` was just built and outlives `dacl`, which points into it; `name` is
+    // NUL-terminated. A null `dacl` is refused below: passed on, it would not mean "inherit" but
+    // "no access list at all", i.e. everyone may do anything. Earlier versions did exactly that.
+    let rc = unsafe {
+        let ok = GetSecurityDescriptorDacl(psd, &mut present, &mut dacl, &mut defaulted) != 0;
+        let rc = if ok && present != 0 && !dacl.is_null() {
+            SetNamedSecurityInfoW(
+                name.as_mut_ptr(),
+                SE_REGISTRY_KEY,
+                DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                null,
+                null,
+                dacl,
+                null,
+            )
+        } else {
+            87 // ERROR_INVALID_PARAMETER
+        };
+        LocalFree(psd);
+        rc
+    };
+    if rc != 0 {
+        return Err(SetupError::Win32("set the registry key's permissions", Error::from_raw_os_error(rc as i32)));
     }
     Ok(())
+}
+
+/// Whether a registry key (`MACHINE\...`) has no access list at all, leaving it open to everyone.
+#[cfg(windows)]
+fn key_is_open_to_all(object: &str) -> bool {
+    const SE_REGISTRY_KEY: u32 = 4;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut SdHandle,
+            group: *mut SdHandle,
+            dacl: *mut SdHandle,
+            sacl: *mut SdHandle,
+            security_descriptor: *mut SdHandle,
+        ) -> u32;
+    }
+    let name = wide(object);
+    let mut dacl: SdHandle = std::ptr::null_mut();
+    let mut psd: SdHandle = std::ptr::null_mut();
+    let none = std::ptr::null_mut();
+    // SAFETY: `name` is NUL-terminated; `dacl` points into `psd`, which is freed here.
+    unsafe {
+        let rc = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_REGISTRY_KEY,
+            DACL_SECURITY_INFORMATION,
+            none,
+            none,
+            &mut dacl,
+            none,
+            &mut psd,
+        );
+        if !psd.is_null() {
+            LocalFree(psd);
+        }
+        rc == 0 && dacl.is_null()
+    }
+}
+
+/// Repair what versions up to 0.25.2 left behind: attaching stripped the access list off the
+/// endpoint's effects key, so anyone could change or delete it. Such a key goes back to the access
+/// it inherits. Best effort, on every elevated run; the action itself doesn't depend on it.
+#[cfg(windows)]
+fn close_open_fx_keys() {
+    let Ok(render) = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(RENDER_KEY) else { return };
+    for id in render.enum_keys().flatten() {
+        let object = format!(r"MACHINE\{RENDER_KEY}\{id}\FxProperties");
+        if key_is_open_to_all(&object) {
+            let _ = set_key_access(&object, "D:");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1799,7 +1988,7 @@ mod tests {
     /// point of this string is the ACL that a real install's very first correction depends on.
     #[test]
     fn the_config_dir_sddl_is_valid() {
-        let psd = config_dir_security_descriptor();
+        let psd = security_descriptor(CONFIG_DIR_SDDL);
         assert!(psd.is_some(), "CONFIG_DIR_SDDL failed to parse: {CONFIG_DIR_SDDL}");
         if let Some(psd) = psd {
             unsafe { LocalFree(psd) };
@@ -2155,14 +2344,72 @@ mod tests {
         // A failure to restart is reported when the steps themselves succeeded.
         let r: Result<u8, &str> = with_audio_stopped(|| Ok(()), || Ok(7), || Err("start failed"));
         assert_eq!(r, Err("start failed"));
-        // And nothing runs if audio wouldn't stop.
+        // And nothing runs if audio wouldn't stop — but it is still told to start, in case it goes
+        // down late.
         let ran = std::cell::Cell::new(false);
         let r: Result<(), &str> = with_audio_stopped(|| Err("stop failed"), || {
             ran.set(true);
             Ok(())
-        }, || Ok(()));
+        }, || {
+            started.set(true);
+            Ok(())
+        });
         assert_eq!(r, Err("stop failed"));
         assert!(!ran.get());
+        assert!(started.get(), "audio was left to go down late, with nothing starting it again");
+    }
+
+    // --- Found by the 2026-12-21 code review.
+
+    /// The state comes from the service manager, whatever language Windows is in.
+    #[test]
+    #[cfg(windows)]
+    fn the_audio_service_state_can_be_read() {
+        assert!(audio_service_state().is_some_and(|s| (1..=7).contains(&s)));
+    }
+
+    /// A key stripped of its access list (what attaching used to do) gets the inherited one back,
+    /// with and without an entry of its own. On a throwaway key of the current user.
+    #[test]
+    #[cfg(windows)]
+    fn an_open_registry_key_gets_its_inherited_access_back() {
+        use winreg::RegKey;
+        use winreg::enums::HKEY_CURRENT_USER;
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SetNamedSecurityInfoW(
+                object_name: *mut u16,
+                object_type: u32,
+                security_info: u32,
+                owner: SdHandle,
+                group: SdHandle,
+                dacl: SdHandle,
+                sacl: SdHandle,
+            ) -> u32;
+        }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let path = format!(r"Software\CAGEqSetupTest-{}", std::process::id());
+        hkcu.create_subkey(&path).unwrap();
+        let object = format!(r"CURRENT_USER\{path}");
+        let strip = || unsafe {
+            let null = std::ptr::null_mut();
+            SetNamedSecurityInfoW(wide(&object).as_mut_ptr(), 4, 0x2000_0004, null, null, null, null)
+        };
+        let run = || {
+            let mut seen = vec![key_is_open_to_all(&object)];
+            for sddl in ["D:", "D:(A;CI;KA;;;BA)"] {
+                assert_eq!(strip(), 0);
+                seen.push(key_is_open_to_all(&object));
+                set_key_access(&object, sddl).unwrap();
+                seen.push(key_is_open_to_all(&object));
+            }
+            // Inherited, not merely empty: with an empty list nobody could write here.
+            hkcu.create_subkey(&path).and_then(|(k, _)| k.set_value("x", &1u32)).unwrap();
+            seen
+        };
+        let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        hkcu.delete_subkey_all(&path).unwrap();
+        assert_eq!(seen.unwrap(), [false, true, false, true, false]);
     }
 
     /// Attaching again adds to what an earlier attach put aside; it used to replace it.
