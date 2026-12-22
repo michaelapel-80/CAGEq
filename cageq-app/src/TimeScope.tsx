@@ -35,6 +35,7 @@ const DEFAULTS: Params = {
   trailTau: 0.01,
   tail: 9,
   glow: 0.8,
+  glowHdr: 0.8,
   beam: 0.6,
   bloom: 0.35,
   haze: 0.1,
@@ -68,24 +69,35 @@ const DEFAULTS: Params = {
 // blurred average trace — the preset that gains most from linear light, its faint density no
 // longer crushed to black. All three tuned live in linear light. In button order, shortest
 // persistence first.
+//
+// Smooth and Distribution have a glow of their own for HDR: the one that brings the brightest 1% of
+// the lit trace to about the default 4x peak (measured on the light itself, with music and noise), so
+// the rest spreads out below it. Not as much of the trace above the peak as `glow` puts above white in
+// SDR: that takes 3.0 and 16, where the phosphor saturates, and it was one near-white patch again.
+// Distribution stays a little under that (6 would reach it): it lights whole patches rather than a thin
+// line, which was uncomfortably bright.
 const PRESETS = {
-  fast: { trailTau: 0.01, tail: 9, glow: 0.8 },
-  smooth: { trailTau: 0.02, tail: 12, glow: 0.8 },
-  distribution: { trailTau: 0.8, tail: 64, glow: 4.0 },
-} satisfies Record<string, Pick<Params, "trailTau" | "tail" | "glow">>;
+  fast: { trailTau: 0.01, tail: 9, glow: 0.8, glowHdr: 0.8 },
+  smooth: { trailTau: 0.02, tail: 12, glow: 0.8, glowHdr: 1.6 },
+  distribution: { trailTau: 0.8, tail: 64, glow: 4.0, glowHdr: 5.0 },
+} satisfies Record<string, Pick<Params, "trailTau" | "tail" | "glow" | "glowHdr">>;
 // Stored settings from before the GPU beam's linear light (v1): glow, bloom and haze meant
 // something else there (energy shown as an encoded value, a thresholded bloom), so they take the
 // new defaults rather than carrying numbers over that no longer mean the same. The rest (trail,
 // beam, timebase, trigger) keeps its meaning. Version 2: contrast relative to the trace's colour —
-// linear-light settings (v1) brought along by retuneForRelativeContrast.
+// linear-light settings (v1) brought along by retuneForRelativeContrast. Version 3: HDR has its own
+// glow, starting at the one there was.
 const TIMESCOPE_PARAMS_MIGRATION: ParamsMigration = {
-  version: 2,
-  migrate: (stored, from) =>
-    from < 1
-      ? { ...stored, glow: DEFAULTS.glow, bloom: DEFAULTS.bloom, haze: DEFAULTS.haze }
-      : from < 2
-        ? retuneForRelativeContrast(stored, DEFAULTS.contrast)
-        : stored,
+  version: 3,
+  migrate: (stored, from) => {
+    const s =
+      from < 1
+        ? { ...stored, glow: DEFAULTS.glow, bloom: DEFAULTS.bloom, haze: DEFAULTS.haze }
+        : from < 2
+          ? retuneForRelativeContrast(stored, DEFAULTS.contrast)
+          : stored;
+    return "glow" in s ? { ...s, glowHdr: s.glow } : s;
+  },
 };
 const PRESET_LABELS: Record<keyof typeof PRESETS, string> = { fast: "scope.presetFast", smooth: "scope.presetSmooth", distribution: "scope.presetDistribution" };
 /** localStorage keys: the detached time scope's own L/R vs mixdown and speed dimming (see `popMode`). */
@@ -445,11 +457,13 @@ export function TimeScope({
       setPopSpeedDimStored(POPOUT_SPEED_DIM_DEFAULT);
     }
   };
-  type NumKey = "trailTau" | "tail" | "glow" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "speedDim" | "triggerFilterHz" | "triggerSlope" | "ease" | "hdrPeak";
+  // The glow in use: the slider and the presets' highlight are about this one (see PRESETS).
+  const glowKey = hdrScreen && params.hdr ? "glowHdr" : "glow";
+  type NumKey = "trailTau" | "tail" | "glow" | "glowHdr" | "rollGlow" | "beam" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "speedDim" | "triggerFilterHz" | "triggerSlope" | "ease" | "hdrPeak";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.01, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
-    { key: "glow", label: t("scope.glow"), hint: t("scope.glowHint"), min: 0.02, max: 12, step: 0.02 },
+    { key: glowKey, label: t("scope.glow"), hint: t(hdrScreen ? "scope.glowHintHdr" : "scope.glowHint"), min: 0.02, max: 12, step: 0.02 },
     { key: "beam", label: t("scope.beam"), hint: t("scope.beamHint"), min: 0.1, max: 8, step: 0.05 },
     { key: "bloom", label: t("scope.bloom"), hint: t("scope.bloomHint"), min: 0, max: 2, step: 0.05 },
     { key: "haze", label: t("scope.haze"), hint: t("scope.hazeHint"), min: 0, max: 4, step: 0.05 },
@@ -472,7 +486,7 @@ export function TimeScope({
   const ROLL_UNUSED: NumKey[] = ["trailTau", "tail", "speedDim", "triggerFilterHz", "triggerSlope", "ease"];
   // Glow is roll's own there (see DEFAULTS.rollGlow), on a range to match.
   const controls = rolling
-    ? CONTROLS.filter((c) => !ROLL_UNUSED.includes(c.key)).map((c) => (c.key === "glow" ? { ...c, key: "rollGlow" as const, max: 40, step: 0.1 } : c))
+    ? CONTROLS.filter((c) => !ROLL_UNUSED.includes(c.key)).map((c) => (c.key === glowKey ? { ...c, key: "rollGlow" as const, hint: t("scope.glowHint"), max: 40, step: 0.1 } : c))
     : CONTROLS;
 
   return (
@@ -572,7 +586,7 @@ export function TimeScope({
               <div className="pl-toggle vs-tune-seg">
                 {(Object.keys(PRESETS) as (keyof typeof PRESETS)[]).map((key) => {
                   const pr = PRESETS[key];
-                  const on = params.trailTau === pr.trailTau && params.tail === pr.tail && params.glow === pr.glow;
+                  const on = params.trailTau === pr.trailTau && params.tail === pr.tail && params[glowKey] === pr[glowKey];
                   return (
                     <button key={key} type="button" className={on ? "on" : ""} onClick={() => setParams((prev) => ({ ...prev, ...pr }))}>
                       {t(PRESET_LABELS[key])}

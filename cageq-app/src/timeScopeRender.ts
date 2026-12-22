@@ -36,6 +36,7 @@ export type Params = {
   trailTau: number;
   tail: number;
   glow: number;
+  glowHdr: number; // glow while the trace is shown in HDR (see SpectrumScope's own Params doc)
   beam: number;
   bloom: number; // tight-radius glow intensity (phosphor.ts's bloomIntensity) — 0 = off; see
   //                Vectorscope.tsx's own Params doc, tried there first
@@ -401,6 +402,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     const W = cv.width;
     const H = cv.height;
     const lanes = laneLayout(mode, H);
+    const glow = state.hdrScreen && p.hdr ? p.glowHdr : p.glow;
 
     if (peakDb.length !== lanes.length) {
       peakDb = lanes.map(() => DB_FLOOR);
@@ -740,7 +742,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
         ctx.lineWidth = lineWidth;
         ctx.lineJoin = "round";
         ctx.lineCap = "round";
-        ctx.strokeStyle = `rgba(${ar},${ag},${ab},${p.glow * FALLBACK_GLOW_SCALE})`;
+        ctx.strokeStyle = `rgba(${ar},${ag},${ab},${glow * FALLBACK_GLOW_SCALE})`;
         for (const path of paths) ctx.stroke(path);
         heldPaths = { paths, width: lineWidth, style: ctx.strokeStyle };
       } else {
@@ -826,7 +828,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
           for (let i = 0; i < stretches; i++) {
             sweepSteps[3 * i] = Math.exp((-i * h) / easeTau);
             sweepSteps[3 * i + 1] = Math.exp((-(i + 1) * h) / easeTau);
-            sweepSteps[3 * i + 2] = p.glow * sweepWeights[i];
+            sweepSteps[3 * i + 2] = glow * sweepWeights[i];
           }
           const sweeps: TraceSweeps = {
             data: sweepData,
@@ -843,7 +845,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
           // Held, it's the shape the frame ended on, at rest.
           const rest = sweepSteps[3 * stretches - 2];
           heldSegs = null;
-          heldSweeps = { ...sweeps, steps: new Float32Array([rest, rest, p.glow]), stepCount: 1, reuse: true };
+          heldSweeps = { ...sweeps, steps: new Float32Array([rest, rest, glow]), stepCount: 1, reuse: true };
         } else {
           for (let lane = 0; lane < lanes.length; lane++) {
             const { cy, amp } = lanes[lane];
@@ -869,7 +871,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
                 segData[o + 2] = x1;
                 segData[o + 3] = y1;
                 const len = Math.hypot(x1 - x0, y1 - y0); // never zero: x always moves
-                segData[o + 4] = p.glow * (p.speedDim === 1 ? pieceDx / len : Math.pow(pieceDx / len, p.speedDim));
+                segData[o + 4] = glow * (p.speedDim === 1 ? pieceDx / len : Math.pow(pieceDx / len, p.speedDim));
                 o += 5;
                 x0 = x1;
                 y0 = y1;
