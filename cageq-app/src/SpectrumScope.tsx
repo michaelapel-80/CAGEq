@@ -48,6 +48,9 @@ type Params = {
   trailTau: number;
   tail: number;
   glow: number;
+  // Glow while the trace is shown in HDR. Its own value: light that spreads out over the range above
+  // white there is one flat overexposed patch without it.
+  glowHdr: number;
   bloom: number;
   haze: number;
   saturation: number; // the phosphor's saturation (phosphor.ts's setTone) — 0 = linear
@@ -72,6 +75,7 @@ const DEFAULTS: Params = {
   trailTau: 0.1,
   tail: 3,
   glow: 0.16,
+  glowHdr: 0.16,
   bloom: 0.3,
   haze: 0.4,
   saturation: 2.0,
@@ -91,15 +95,18 @@ const FALLBACK_GLOW_SCALE = 0.2 / DEFAULTS.glow;
 // Stored settings from before linear light (v1): glow, bloom and haze meant something else there
 // (encoded values, a thresholded bloom), so they take the new defaults. Version 2: contrast
 // relative to the trace's colour — linear-light settings (v1) brought along by
-// retuneForRelativeContrast.
+// retuneForRelativeContrast. Version 3: HDR has its own glow, starting at the one there was.
 const SPECTRUM_PARAMS_MIGRATION: ParamsMigration = {
-  version: 2,
-  migrate: (stored, from) =>
-    from < 1
-      ? { ...stored, glow: DEFAULTS.glow, bloom: DEFAULTS.bloom, haze: DEFAULTS.haze }
-      : from < 2
-        ? retuneForRelativeContrast(stored, DEFAULTS.contrast)
-        : stored,
+  version: 3,
+  migrate: (stored, from) => {
+    const s =
+      from < 1
+        ? { ...stored, glow: DEFAULTS.glow, bloom: DEFAULTS.bloom, haze: DEFAULTS.haze }
+        : from < 2
+          ? retuneForRelativeContrast(stored, DEFAULTS.contrast)
+          : stored;
+    return "glow" in s ? { ...s, glowHdr: s.glow } : s;
+  },
 };
 // Curated Trail/Tail/Glow combinations. The Trail/Glow orthogonality fix below (`TAU_REF/trailTau`
 // in doseMult) keeps *steady-state* brightness independent of trailTau in theory, but live tuning
@@ -109,9 +116,12 @@ const SPECTRUM_PARAMS_MIGRATION: ParamsMigration = {
 // value *distribution* over that window (density, not just a mean) — a much better read of e.g.
 // dense electronic material than slowing the FFT itself (which only ever collapses to one averaged
 // number per bin). Numbers below are a starting point for that live tuning, not the final word.
-const PRESETS: Record<"fast" | "distribution", Pick<Params, "trailTau" | "tail" | "glow">> = {
-  fast: { trailTau: 0.02, tail: 1, glow: 0.08 },
-  distribution: { trailTau: 2.0, tail: 64, glow: 0.3 },
+// Its HDR glow is what fills the range up to the default 4x peak the way 0.3
+// fills SDR's: contrast raises light to the 2.2, so 4x the light is 4^(1/2.2) = 1.9x the glow. Tuning
+// by eye landed on 0.58.
+const PRESETS: Record<"fast" | "distribution", Pick<Params, "trailTau" | "tail" | "glow" | "glowHdr">> = {
+  fast: { trailTau: 0.02, tail: 1, glow: 0.08, glowHdr: 0.08 },
+  distribution: { trailTau: 2.0, tail: 64, glow: 0.3, glowHdr: 0.56 },
 };
 // Trail/Glow orthogonality: at steady state (a dose added every commit, decaying at
 // `exp(-dt/trailTau)` between them), accumulated brightness is approximately
@@ -708,6 +718,7 @@ export function SpectrumScope({
           easeFor = easeKey;
           easeY.set(targetY.subarray(0, count + 1));
         }
+        const glow = hdrAvailableRef.current && p.hdr ? p.glowHdr : p.glow;
         const dx = W / count;
         if (!ctx) {
           if (sweepData.length < 6 * count) sweepData = new Float32Array(6 * count);
@@ -728,7 +739,7 @@ export function SpectrumScope({
           for (let i = 0; i < stretches; i++) {
             sweepSteps[3 * i] = Math.exp((-i * h) / STROKE_SMOOTH_TAU);
             sweepSteps[3 * i + 1] = Math.exp((-(i + 1) * h) / STROKE_SMOOTH_TAU);
-            sweepSteps[3 * i + 2] = p.glow * SWEEP_ENERGY * sweepWeights[i];
+            sweepSteps[3 * i + 2] = glow * SWEEP_ENERGY * sweepWeights[i];
           }
           // `dim` 1: the beam crosses the frequency axis at a constant rate (see SWEEP_ENERGY).
           phos.addSweeps!({
@@ -976,11 +987,14 @@ export function SpectrumScope({
   };
 
   const set = <K extends keyof Params>(k: K, v: Params[K]) => setParams((prev) => ({ ...prev, [k]: v }));
-  type NumKey = "trailTau" | "tail" | "glow" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "hdrPeak" | "floor";
+  // The glow in use: the slider and the presets' highlight are about this one (see Params.glowHdr).
+  const glowKey = hdrAvailable && params.hdr ? "glowHdr" : "glow";
+  const atPreset = (p: (typeof PRESETS)["fast"]) => params.trailTau === p.trailTau && params.tail === p.tail && params[glowKey] === p[glowKey];
+  type NumKey = "trailTau" | "tail" | "glow" | "glowHdr" | "bloom" | "haze" | "saturation" | "contrast" | "headroom" | "bloomWhite" | "hdrPeak" | "floor";
   const CONTROLS: { key: NumKey; label: string; hint: string; min: number; max: number; step: number }[] = [
     { key: "trailTau", label: t("scope.trail"), hint: t("scope.trailHint"), min: 0.02, max: 2.0, step: 0.01 },
     { key: "tail", label: t("scope.tail"), hint: t("scope.tailHint"), min: 1, max: 64, step: 1 },
-    { key: "glow", label: t("scope.glow"), hint: t("scope.glowHint"), min: 0.02, max: 1, step: 0.02 },
+    { key: glowKey, label: t("scope.glow"), hint: t(hdrAvailable ? "scope.glowHintHdr" : "scope.glowHint"), min: 0.02, max: 1, step: 0.02 },
     { key: "bloom", label: t("scope.bloom"), hint: t("scope.bloomHint"), min: 0, max: 2, step: 0.05 },
     { key: "haze", label: t("scope.haze"), hint: t("scope.hazeHint"), min: 0, max: 4, step: 0.05 },
     { key: "saturation", label: t("scope.saturation"), hint: t("scope.saturationHint"), min: 0, max: 10, step: 0.1 },
@@ -1079,22 +1093,14 @@ export function SpectrumScope({
               <div className="pl-toggle vs-tune-seg">
                 <button
                   type="button"
-                  className={
-                    params.trailTau === PRESETS.fast.trailTau && params.tail === PRESETS.fast.tail && params.glow === PRESETS.fast.glow ? "on" : ""
-                  }
+                  className={atPreset(PRESETS.fast) ? "on" : ""}
                   onClick={() => setParams((prev) => ({ ...prev, ...PRESETS.fast }))}
                 >
                   {t("scope.presetFast")}
                 </button>
                 <button
                   type="button"
-                  className={
-                    params.trailTau === PRESETS.distribution.trailTau &&
-                    params.tail === PRESETS.distribution.tail &&
-                    params.glow === PRESETS.distribution.glow
-                      ? "on"
-                      : ""
-                  }
+                  className={atPreset(PRESETS.distribution) ? "on" : ""}
                   onClick={() => setParams((prev) => ({ ...prev, ...PRESETS.distribution }))}
                 >
                   {t("scope.presetDistribution")}

@@ -158,6 +158,7 @@
     "peakReadout": "The strongest fundamentals; their notes are at the top of the spectrum. ×3: a harmonic (here the 3rd) of one of them. In brackets: a fundamental that is missing itself, worked out from its harmonics",
     "glow": "Glow",
     "glowHint": "Trace brightness at full (slow-moving) intensity — faster-moving segments dim from here",
+    "glowHintHdr": "Trace brightness at full (slow-moving) intensity — faster-moving segments dim from here. HDR has its own value",
     "glowLine": "Line glow",
     "glowLineHint": "Brightness of the line showing the current spectrum",
     "glowFill": "Fill glow",

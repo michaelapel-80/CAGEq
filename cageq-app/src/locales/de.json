@@ -158,6 +158,7 @@
     "peakReadout": "Die stärksten Grundtöne; ihre Noten stehen oben im Spektrum. ×3: ein Oberton (hier der 3. Teilton) eines davon. In Klammern: ein Grundton, der selbst fehlt, aus seinen Obertönen erschlossen",
     "glow": "Glühen",
     "glowHint": "Helligkeit der Spur bei voller (langsam bewegter) Intensität — schneller bewegte Abschnitte dunkeln von hier aus ab",
+    "glowHintHdr": "Helligkeit der Spur bei voller (langsam bewegter) Intensität — schneller bewegte Abschnitte dunkeln von hier aus ab. Für HDR gilt ein eigener Wert",
     "glowLine": "Glühen Linie",
     "glowLineHint": "Helligkeit der Linie, die das aktuelle Spektrum zeigt",
     "glowFill": "Glühen Fläche",
