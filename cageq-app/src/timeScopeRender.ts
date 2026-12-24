@@ -103,12 +103,13 @@ const TRACE_HOLD_MS = 100;
 // edge every ~43 ms) or a reverb tail's irregular lows, that's ~25 changes a second, and with a
 // short trail each one landed as a near-hard cut: it read as dropped frames although the lock was
 // right. So the drawn trace eases toward each new picture instead (exponentially, the Ease
-// setting's time constant, ms; 8 chosen live, after 15 on a side-by-side harness), drawn at the
-// shapes it passes through: the picture changes continuously between edges. Triggered pictures
-// line up at the trigger point, so consecutive ones differ mostly in shape, growing to the right —
-// where easing reads as change in place, not the morph it makes of a free-running window sliding
-// under it; free-run doesn't ease. Far from a real CRT, which jumps per sweep, but dense content
-// reads much clearer for it.
+// setting's time constant, ms; 4 chosen live, after 15 and 8: a transient sits elsewhere in each new
+// picture, so it only grows until the next edge, and with an edge every 9 ms 8 left it at 68% of its
+// height, 4 at 90%), drawn at the shapes it passes through: the picture changes continuously between
+// edges. Triggered pictures line up at the trigger point, so consecutive ones differ mostly in shape,
+// growing to the right — where easing reads as change in place, not the morph it makes of a
+// free-running window sliding under it; free-run doesn't ease. Far from a real CRT, which jumps per
+// sweep, but dense content reads much clearer for it.
 //
 // The GPU draws the motion itself: each piece of the trace swept from where the frame starts to where
 // it ends, as one smear (phosphor.ts's `addSweeps`). Easing and the path's reconstruction are both
