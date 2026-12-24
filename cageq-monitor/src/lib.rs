@@ -262,7 +262,7 @@ mod windows_impl {
     /// The manual stop's fade-out gain `frames_since` frames after the stop, of a fade
     /// `fade_frames` long: linear from 1 down, `None` once it's done.
     fn stop_ramp(frames_since: u64, fade_frames: u64) -> Option<f32> {
-        (frames_since < fade_frames).then(|| 1.0 - frames_since as f32 / fade_frames as f32)
+        (frames_since < fade_frames).then_some(1.0 - frames_since as f32 / fade_frames as f32)
     }
 
     /// `get_device_period()`'s own default, floored at [`BUFFER_FLOOR_HNS`] — see that constant's
@@ -858,10 +858,10 @@ mod windows_impl {
         let rate = mix.get_samplespersec();
         let channels = mix.get_nchannels();
         let desired =
-            WaveFormat::new(32, 32, &SampleType::Float, rate as usize, channels as usize, None);
+            WaveFormat::new(32, 32, SampleType::Float, rate as usize, channels as usize, None);
         let block_align = desired.get_blockalign() as usize;
         let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: safe_buffer_hns(&audio_client)? };
-        audio_client.initialize_client(&desired, &Direction::Render, &mode)?;
+        audio_client.initialize_client(&desired, Direction::Render, mode, None)?;
         let render = audio_client.get_audiorenderclient()?;
 
         let gain = 10f32.powf(crate::signal::SAFE_PLAYBACK_CEILING_DBFS / 20.0);
@@ -897,7 +897,7 @@ mod windows_impl {
             }
             let frames = buf.len() / block_align;
             if frames > 0 {
-                render.write_to_device(frames, &buf, None)?;
+                render.write_to_device(&buf, None)?;
             }
         }
         let _ = audio_client.stop_stream();
@@ -928,10 +928,9 @@ mod windows_impl {
         let mix = audio_client.get_mixformat()?;
         let rate = mix.get_samplespersec();
         let channels = mix.get_nchannels();
-        let desired = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, channels as usize, None);
-        let block_align = desired.get_blockalign() as usize;
+        let desired = WaveFormat::new(32, 32, SampleType::Float, rate as usize, channels as usize, None);
         let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: safe_buffer_hns(&audio_client)? };
-        audio_client.initialize_client(&desired, &Direction::Render, &mode)?;
+        audio_client.initialize_client(&desired, Direction::Render, mode, None)?;
         let render = audio_client.get_audiorenderclient()?;
         let buffer_frames = audio_client.get_buffer_size()? as usize;
         let lead = ((TONE_LEAD_SECS * rate as f64) as usize).clamp(1, buffer_frames);
@@ -972,7 +971,7 @@ mod windows_impl {
                     buf.extend_from_slice(&bytes);
                 }
             }
-            render.write_to_device(buf.len() / block_align, &buf, None)?;
+            render.write_to_device(&buf, None)?;
             if stop_deadline.is_some() && tone.is_silent() {
                 break;
             }
@@ -1023,10 +1022,10 @@ mod windows_impl {
         // Source rate: the device mix rate unless forced — when it differs, AUTOCONVERT below
         // makes the engine resample up/down to the mix rate (the whole point of `rate_override`).
         let rate = params.rate_override.unwrap_or(mix_rate);
-        let desired = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, channels as usize, None);
+        let desired = WaveFormat::new(32, 32, SampleType::Float, rate as usize, channels as usize, None);
         let block_align = desired.get_blockalign() as usize;
         let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: safe_buffer_hns(&audio_client)? };
-        audio_client.initialize_client(&desired, &Direction::Render, &mode)?;
+        audio_client.initialize_client(&desired, Direction::Render, mode, None)?;
         let render = audio_client.get_audiorenderclient()?;
 
         let gain = 10f32.powf(params.level_dbfs / 20.0);
@@ -1158,7 +1157,7 @@ mod windows_impl {
             }
             let frames = buf.len() / block_align;
             if frames > 0 {
-                render.write_to_device(frames, &buf, None)?;
+                render.write_to_device(&buf, None)?;
             }
         }
 
@@ -1911,7 +1910,7 @@ mod windows_impl {
     /// The active render device with the app's endpoint id (registry GUID), if it is there.
     fn find_device(enumerator: &DeviceEnumerator, id: &str) -> Result<Option<Device>, Box<dyn Error>> {
         let want = id.to_ascii_lowercase();
-        for dev in &enumerator.get_device_collection(&Direction::Render)? {
+        for dev in &enumerator.get_device_collection(Direction::Render)? {
             let dev = dev?;
             if let Ok(dev_id) = dev.get_id() {
                 if dev_id.to_ascii_lowercase().contains(&want) {
@@ -1933,7 +1932,7 @@ mod windows_impl {
                 return Ok((dev, false));
             }
         }
-        Ok((enumerator.get_default_device(&Direction::Render)?, endpoint_id.is_some()))
+        Ok((enumerator.get_default_device(Direction::Render)?, endpoint_id.is_some()))
     }
 
     /// The default render endpoint's id — for the deep-link default check. Own-thread COM init
@@ -1941,7 +1940,7 @@ mod windows_impl {
     pub(super) fn default_render_id() -> Option<String> {
         let _ = initialize_mta(); // fresh thread → no COM yet; ignore (enumerator fails to None if not)
         let enumerator = DeviceEnumerator::new().ok()?;
-        let dev = enumerator.get_default_device(&Direction::Render).ok()?;
+        let dev = enumerator.get_default_device(Direction::Render).ok()?;
         dev.get_id().ok()
     }
 
@@ -2281,7 +2280,7 @@ mod windows_impl {
         let rate = device_rate.min(CAPTURE_RATE_CAP);
         let channels = mix.get_nchannels();
         let desired =
-            WaveFormat::new(32, 32, &SampleType::Float, rate as usize, channels as usize, None);
+            WaveFormat::new(32, 32, SampleType::Float, rate as usize, channels as usize, None);
         let bytes_per_frame = desired.get_blockalign() as usize;
 
         // Event-driven: woken as each loopback packet lands (one per engine pass, the device's
@@ -2289,7 +2288,7 @@ mod windows_impl {
         // different amount every time. See CAPTURE_WAIT_MS for the timeout.
         let mode =
             StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: safe_buffer_hns(&audio_client)? };
-        audio_client.initialize_client(&desired, &Direction::Capture, &mode)?;
+        audio_client.initialize_client(&desired, Direction::Capture, mode, None)?;
         let packet_event = audio_client.set_get_eventhandle()?;
         let capture = audio_client.get_audiocaptureclient()?;
 

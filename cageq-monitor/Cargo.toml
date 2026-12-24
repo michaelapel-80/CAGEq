@@ -14,4 +14,4 @@ realfft = "3.5.0"
 serde = { version = "1.0.229", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
-wasapi = "0.23.0"
+wasapi = "0.28.0"

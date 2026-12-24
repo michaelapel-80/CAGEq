@@ -322,7 +322,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(want) => {
             let want = want.to_ascii_lowercase();
             let mut found = None;
-            for dev in &enumerator.get_device_collection(&Direction::Render)? {
+            for dev in &enumerator.get_device_collection(Direction::Render)? {
                 let dev = dev?;
                 if dev.get_friendlyname().map(|n| n.to_ascii_lowercase().contains(&want)).unwrap_or(false) {
                     found = Some(dev);
@@ -331,7 +331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             found.ok_or_else(|| format!("no render device matching \"{want}\""))?
         }
-        None => enumerator.get_default_device(&Direction::Render)?,
+        None => enumerator.get_default_device(Direction::Render)?,
     };
     eprintln!("[testtone] device: {}", device.get_friendlyname().unwrap_or_else(|_| "<unknown>".into()));
 
@@ -349,7 +349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let every_n_frames = ((interval_ms / 1000.0) * rate as f64).round().max(1.0) as u64;
         signal = Signal::Poison { carrier_hz, every_n_frames };
     }
-    let desired = WaveFormat::new(32, 32, &SampleType::Float, rate as usize, channels as usize, None);
+    let desired = WaveFormat::new(32, 32, SampleType::Float, rate as usize, channels as usize, None);
     let block_align = desired.get_blockalign() as usize;
 
     // Buffer duration: at least 100ms (BUFFER_FLOOR_HNS), not just the device's own bare
@@ -369,7 +369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let buffer_duration_hns = def_period.max(BUFFER_FLOOR_HNS);
     let mode = StreamMode::PollingShared { autoconvert: true, buffer_duration_hns };
     audio_client
-        .initialize_client(&desired, &Direction::Render, &mode)
+        .initialize_client(&desired, Direction::Render, mode, None)
         .map_err(|e| format!("initialize_client at {rate} Hz failed ({e:?}) — the endpoint may not accept this source rate"))?;
     let render = audio_client.get_audiorenderclient()?;
     eprintln!(
@@ -523,7 +523,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let frames = buf.len() / block_align;
         if frames > 0 {
-            render.write_to_device(frames, &buf, None)?;
+            render.write_to_device(&buf, None)?;
         }
         if buf.is_empty() {
             break 'play;
