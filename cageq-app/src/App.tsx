@@ -691,6 +691,8 @@ function App() {
   const [flat, setFlat] = useState(false);
   const [infrasoundAck, setInfrasoundAck] = useState(false); // see SlotInputs.infrasoundAck
   const [stages, setStages] = useState<Stages>(defaultStages()); // the three per-slot filter stages
+  // A band's Fc is being changed and not confirmed yet: the grid keeps its columns where they are.
+  const [fcMoving, setFcMoving] = useState(false);
   const [activeStage, setActiveStage] = useState<StageId>("fit"); // which stage the grid/chart edits (restored from resume)
   // Read-only "AutoEq fit" tab in the band section: shows the automatic parametric fit (not one
   // of the editable stages). A view flag, not a StageId, so `stages[activeStage]` stays valid and
@@ -1663,13 +1665,17 @@ function App() {
   };
   // Mark a commit boundary (gesture end / discrete action). The seal effect turns the captured
   // baseline into an undo entry — done in an effect, not here, so it reads the settled `stages`.
-  const commitHistory = () => setCommitToken((t) => t + 1);
+  const commitHistory = () => {
+    setCommitToken((t) => t + 1);
+    setFcMoving(false);
+  };
   // Left alone when already empty: a fresh [] every slot switch re-rendered the whole app a second
   // time right after the switch's own render, costing the scopes a frame at high refresh rates.
   const resetHistory = () => {
     setUndoStack((u) => (u.length ? [] : u));
     setRedoStack((r) => (r.length ? [] : r));
     historyBaseline.current = null;
+    setFcMoving(false);
   };
   // Seal a completed gesture into the undo stack. Keyed on commitToken (NOT stages) so it fires
   // only at commit boundaries, never on the throttled inputs mid-drag; `stages` here is the
@@ -1699,6 +1705,7 @@ function App() {
     if (activeSlot === "Dry" || undoStack.length === 0) return;
     const prev = undoStack[undoStack.length - 1];
     historyBaseline.current = null; // the restore itself must not seal a new entry
+    setFcMoving(false);
     dropAudition();
     setRedoStack((r) => [...r, stages].slice(-50));
     setUndoStack((u) => u.slice(0, -1));
@@ -1709,6 +1716,7 @@ function App() {
     if (activeSlot === "Dry" || redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
     historyBaseline.current = null;
+    setFcMoving(false);
     dropAudition();
     setUndoStack((u) => [...u, stages].slice(-50));
     setRedoStack((r) => r.slice(0, -1));
@@ -2178,6 +2186,7 @@ function App() {
     // delay 0 is the final/commit call (scrub release, blur, Enter, kind cycle, bypass toggle);
     // delay 70 is a live throttled input mid-drag, which must not seal a history entry.
     if (delay === 0) commitHistory();
+    else if (patch.freq_hz != null) setFcMoving(true);
   };
   const removeFilter = (i: number) => {
     // The fixed Bass/Treble/Air macros are never removable (the grid hides their ✕; the
@@ -3799,6 +3808,7 @@ function App() {
                           onIsolate={gridIsolate}
                           toneIndex={toneOn && toneLink?.stage === activeStage ? toneLink.idx : null}
                           onTone={gridTone}
+                          holdOrder={fcMoving}
                           onInput={gridInput}
                           onCommit={gridCommit}
                           onAdd={gridAdd}

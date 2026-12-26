@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, type CSSProperties } from "react";
+import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { Band, expandTilts, FilterKind, HP_DEFAULT, HP_SLOPES, TILT_MAX_SLOPE } from "./biquad";
 import { fcHue, logNorm } from "./fcColor";
@@ -21,6 +21,9 @@ import { ScrubNumber } from "./ScrubNumber";
  * its DOM identity (and thus keyboard focus) even when an Fc edit slides it past a
  * neighbour. That structurally avoids the index-vs-reorder bug class the HTML mockup had
  * to hand-guard against, so no neighbour-clamping is needed here.
+ *
+ * They are only re-sorted once an edit is confirmed (`holdOrder`), and never while a button is held
+ * down on the grid: a column must not move away from under the pointer.
  */
 
 /** A tone band, plus two frontend-only flags:
@@ -38,6 +41,8 @@ export type ToneGridProps = {
   /** The active stage's colour — lights the faders / LEDs / lit columns in the stage's hue,
    *  so the grid matches its stage chip (Fit cyan / Content pink / Tone green). */
   accent?: string;
+  /** An Fc is being changed and not confirmed yet, here or on the chart: keep the columns' order. */
+  holdOrder?: boolean;
   /** Live, throttled — every scrub frame / fader move / keystroke. */
   onInput: (index: number, patch: Partial<ToneBand>) => void;
   /** Final, un-throttled — drag release / blur / Enter / enable toggle. */
@@ -176,6 +181,7 @@ export const ToneGrid = memo(function ToneGrid({
   allowHighPass = true,
   allowTilt = true,
   sectionsLeft = Infinity,
+  holdOrder,
   onInput,
   onCommit,
   onAdd,
@@ -197,7 +203,26 @@ export const ToneGrid = memo(function ToneGrid({
   };
   // Display order: sort indices by Fc; storage order (and thus the indices we pass back)
   // never changes here, so focus survives a visual reorder.
-  const order = filters.map((_, i) => i).sort((a, b) => filters[a].freq_hz - filters[b].freq_hz);
+  const orderRef = useRef<number[]>([]);
+  // Pressing on another band leaves the field being edited, which confirms it: sorted right then, the
+  // columns would move between the press and its release, and the click would miss.
+  const [pressed, setPressed] = useState(false);
+  useEffect(() => {
+    if (!pressed) return;
+    let timer: number | undefined;
+    const release = () => (timer = window.setTimeout(() => setPressed(false))); // after the click
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  }, [pressed]);
+  if (!(holdOrder || pressed) || orderRef.current.length !== filters.length) {
+    orderRef.current = filters.map((_, i) => i).sort((a, b) => filters[a].freq_hz - filters[b].freq_hz);
+  }
+  const order = orderRef.current;
 
   // A newly-added band (keyboard/Add path) is "born selected": scroll its column into view and
   // flash it. Its Fc field additionally enters edit mode via `beginEditSignal` below, so a
@@ -236,7 +261,7 @@ export const ToneGrid = memo(function ToneGrid({
   };
 
   return (
-    <div className={`tg-grid${readOnly ? " tg-readonly" : ""}`} ref={gridRef} role="group" aria-label={t("bands.title")} style={accent ? ({ "--tg": accent } as CSSProperties) : undefined}>
+    <div className={`tg-grid${readOnly ? " tg-readonly" : ""}`} ref={gridRef} onPointerDown={() => setPressed(true)} role="group" aria-label={t("bands.title")} style={accent ? ({ "--tg": accent } as CSSProperties) : undefined}>
       {order.map((i) => {
         const f = filters[i];
         const macroId = f.fixed ? (f.macro ?? (f.kind === "LowShelf" ? "Bass" : "Treble")) : null;
