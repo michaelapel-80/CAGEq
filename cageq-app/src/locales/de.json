@@ -139,6 +139,9 @@
   "macros": { "Bass": "Bass", "Treble": "Höhen", "Air": "Luft" },
 
   "scope": {
+    "gain": "Verstärkung für beide Scopes: bringt von Streamingdiensten leiser gestellte Musik auf ihren ursprünglichen Pegel zurück. Wird nicht gespeichert",
+    "gainAuto": "Auto",
+    "gainAutoTitle": "Auto: hebt die Verstärkung an, bis die lauteste Spitze der letzten 10 s Vollaussteuerung erreicht, höchstens +12 dB",
     "tune": "Abstimmung",
     "close": "Schließen",
     "popOut": "In separatem Fenster öffnen",

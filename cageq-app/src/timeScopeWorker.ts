@@ -31,8 +31,9 @@ export type TimeScopeWorkerIn =
   | { type: "frameCap"; cap: number }
   | { type: "hidden"; hidden: boolean };
 
-/** To the component: a warning, for the page's console; or a failure to start. */
-export type TimeScopeWorkerOut = { type: "warn"; text: string } | { type: "failed"; why: string };
+/** To the component: a warning, for the page's console; the trace's peak (TimeScopeEnv); or a failure to
+ *  start. */
+export type TimeScopeWorkerOut = { type: "warn"; text: string } | { type: "peak"; peak: number } | { type: "failed"; why: string };
 
 const post = (m: TimeScopeWorkerOut) => (self as unknown as Worker).postMessage(m);
 
@@ -85,6 +86,7 @@ self.onmessage = async (e: MessageEvent<TimeScopeWorkerIn>) => {
         hidden: () => hidden,
         accent: m.accent,
         frameDue: frameGateWith(() => cap),
+        onPeak: (peak) => post({ type: "peak", peak }),
         warn: (text) => post({ type: "warn", text }),
       },
       { ...m.state, ...pending },

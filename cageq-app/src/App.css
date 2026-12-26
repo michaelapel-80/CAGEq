@@ -1218,14 +1218,53 @@ select:disabled {
 .vs-tool:hover,
 .vs-tool.on {
   opacity: 1;
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--tool-accent, var(--accent));
+  border-color: color-mix(in srgb, var(--tool-accent, var(--accent)) 55%, transparent);
+}
+/* The gain and its Auto: the peak lines' amber, as they say the picture is scaled, not which mode it's in. */
+.vs-tool-gain {
+  --tool-accent: #e6a23c;
+}
+/* The gain's place on both scopes: the one corner without a label in any of the vectorscope's views. */
+.vs-tools.vs-tools-bottom {
+  top: auto;
+  bottom: 6px;
 }
 /* A text-label tool (e.g. the time scope's L/R ⇄ Mix toggle) rather than a single glyph — a touch
    more horizontal padding so the label doesn't crowd its border. */
 .vs-tool-text {
   padding: 0.05em 0.45em;
   font-variant-numeric: tabular-nums;
+}
+/* The shared gain (scopeGain.tsx): an input made to look like the buttons beside it. The long selector
+   outranks the general one for inputs. */
+.vs-gain {
+  display: flex;
+}
+.vs-tools .vs-gain input.vs-tool.vs-tool-text {
+  width: 4.6em;
+  margin: 0;
+  padding: 0.05em 0;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: 0.85em;
+  font-weight: inherit;
+  line-height: 1;
+  text-align: center;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.35);
+  color: rgba(255, 255, 255, 0.55);
+  box-shadow: none;
+}
+.vs-tools .vs-gain input.vs-tool.vs-tool-text:hover,
+.vs-tools .vs-gain input.vs-tool.vs-tool-text:focus,
+.vs-tools .vs-gain input.vs-tool.vs-tool-text.on {
+  color: var(--tool-accent);
+  border-color: color-mix(in srgb, var(--tool-accent) 55%, transparent);
+}
+.vs-tools .vs-gain input.vs-tool.vs-tool-text:focus {
+  opacity: 1;
 }
 /* A detached scope window: a full-viewport dark screen with the scope filling it. */
 .scope-window {

@@ -6,6 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { scopeReader, soundQuiet, workerRing } from "./streams";
 import { onPageHidden, pageHidden } from "./pageHidden";
 import { useHdrScreen } from "./hdrScreen";
+import { reportScopePeak, ScopeGainTool, watchScopeGain } from "./scopeGain";
 import { accentRgb, backdropRgb, retuneForRelativeContrast } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS } from "./rollScope";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
@@ -239,6 +240,7 @@ export function TimeScope({
 
   // The active EQ cascade, for undistort: the render loop builds its own inverse from it (see
   // Vectorscope's identical structure).
+  const gainRef = useRef(1);
   const eqRef = useRef<ScopeEq>({ filters: [], preampDb: 0, model: "Rbj" }); // placeholder until the first `scope-eq` arrives
 
   // Own the scope-stream + `scope-eq` subscriptions — independent of the vectorscope's, so either
@@ -316,7 +318,7 @@ export function TimeScope({
     if (!screen) return;
     const accent = accentRgb(screen);
     backdropRef.current = backdropRgb(screen);
-    const state = (): TimeScopeState => ({ params: paramsRef.current, eq: eqRef.current, beamScale: beamRef.current, width: sizeRef.current.w, height: sizeRef.current.h, hdrScreen: hdrRef.current, backdrop: backdropRef.current });
+    const state = (): TimeScopeState => ({ params: paramsRef.current, eq: eqRef.current, gain: gainRef.current, beamScale: beamRef.current, width: sizeRef.current.w, height: sizeRef.current.h, hdrScreen: hdrRef.current, backdrop: backdropRef.current });
     let active = true;
     let canvases: HTMLCanvasElement[] = [];
     let stop = () => {};
@@ -342,7 +344,7 @@ export function TimeScope({
       stop();
       const { peakCv, trailCv } = makeCanvases();
       const { reader, release } = scopeReader();
-      const r = startTimeScopeRender({ trail: trailCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate() }, state());
+      const r = startTimeScopeRender({ trail: trailCv, peak: peakCv, take: (now) => reader.take(now), quiet: soundQuiet, hidden: pageHidden, accent, frameDue: frameGate(), onPeak: reportScopePeak }, state());
       rendererRef.current = r;
       stop = () => {
         r?.stop();
@@ -367,6 +369,7 @@ export function TimeScope({
       };
       worker.onmessage = (e: MessageEvent<TimeScopeWorkerOut>) => {
         if (e.data.type === "warn") console.warn(e.data.text);
+        else if (e.data.type === "peak") reportScopePeak(e.data.peak);
         else giveUp(e.data.why);
       };
       worker.onerror = (e) => giveUp(e.message || "failed to load");
@@ -410,6 +413,14 @@ export function TimeScope({
   useEffect(() => {
     rendererRef.current?.set({ hdrScreen });
   }, [hdrScreen]);
+  useEffect(
+    () =>
+      watchScopeGain((gain) => {
+        gainRef.current = gain;
+        rendererRef.current?.set({ gain });
+      }),
+    [],
+  );
   // The beam's scale (appZoom.ts): it moves with the app's zoom, and in the pop-out with the inline
   // tube's size, noted by the main window — looked at a few times a second rather than every frame.
   // With it the tube's colour, which the theme can change.
@@ -539,6 +550,7 @@ export function TimeScope({
             ⚙
           </button>
         </div>
+        <ScopeGainTool />
         {tuning && (
           <div className="vs-tuning">
             <div className="vs-tune-head">

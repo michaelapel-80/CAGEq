@@ -139,6 +139,9 @@
   "macros": { "Bass": "Bass", "Treble": "Treble", "Air": "Air" },
 
   "scope": {
+    "gain": "Gain for both scopes: puts music turned down by a streaming service back to its original level. Not saved",
+    "gainAuto": "Auto",
+    "gainAutoTitle": "Auto: raises the gain until the loudest peak of the last 10 s touches full scale, up to +12 dB",
     "tune": "Tuning",
     "close": "Close",
     "popOut": "Open in a separate window",

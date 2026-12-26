@@ -10,6 +10,8 @@ import { pageHidden } from "./pageHidden";
 import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
 import { useHdrScreen } from "./hdrScreen";
+import { GAIN_SMOOTH_S, PEAK_REPORT_MS, PeakReport } from "./gainRider";
+import { reportScopePeak, ScopeGainTool, watchScopeGain } from "./scopeGain";
 import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { foldSegments, LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
@@ -284,6 +286,10 @@ export function Vectorscope({
   // first EQ arrives.
   const eqRef = useRef<ScopeEq>({ filters: [], preampDb: 0, model: "Rbj" }); // placeholder until the first `scope-eq` arrives
   const invRef = useRef<FadingInverse | null>(null);
+  const gainRef = useRef(1); // the one set
+  const drawnGainRef = useRef(1); // following it (GAIN_SMOOTH_S)
+  const peakReportRef = useRef(new PeakReport(PEAK_REPORT_MS));
+  useEffect(() => watchScopeGain((gain) => (gainRef.current = gain)), []);
 
   // Own the loopback scope-stream subscription (samples, a Channel-backed bus — see streams.ts
   // for why not `listen` events) + the `scope-eq` broadcast (cascade; a real event, it only fires
@@ -521,6 +527,11 @@ export function Vectorscope({
       //    with no separate spot drawn on top. (The Canvas 2D fallback grades by velocity buckets
       //    instead — VEL_BUCKETS stroke calls, not one per segment.)
       let doseMult = 1; // see the fresh-trace branch below for why this isn't always 1
+      // The gain comes after undistort, and without it too (scopeGain.tsx).
+      const gainTo = gainRef.current;
+      const gainStep = 1 / (rate * GAIN_SMOOTH_S);
+      let gain = drawnGainRef.current;
+      let peak = 0;
       const fresh = take.slices;
       const idle = take.state === "idle";
       // A new run of the path when positions stop mapping to the screen as they did.
@@ -590,6 +601,10 @@ export function Vectorscope({
             if (undistort) {
               [l, r] = stepFadingInverse(iv!, l, r);
             }
+            peak = Math.max(peak, Math.abs(l), Math.abs(r));
+            gain += (gainTo - gain) * gainStep;
+            l *= gain;
+            r *= gain;
             const xp = turned ? (r - l) / SQRT2 : l; // rotate −45°: L→up-left, R→up-right, mono→up
             const yp = turned ? (l + r) / SQRT2 : r;
             const px = c + xp * scale;
@@ -623,6 +638,9 @@ export function Vectorscope({
             prevY = py;
           }
         }
+        drawnGainRef.current = gain;
+        const report = peakReportRef.current.push(peak, gainTo, now);
+        if (report !== null) reportScopePeak(report);
         if (!ctx) {
           // The beam's path between samples is the band-limited signal's (beamPath.ts), both axes
           // being band-limited signals: a piece per PIECE_PX of travel, each sample's energy
@@ -787,6 +805,7 @@ export function Vectorscope({
       <div className="vs-screen" style={canvasStyle}>
         <canvas ref={gridRef} className="vectorscope-canvas vs-grid" width={res} height={res} style={canvasStyle} aria-hidden="true" />
         <canvas ref={trailRef} className="vectorscope-canvas vs-trail" width={res} height={res} style={canvasStyle} aria-hidden="true" />
+        <ScopeGainTool />
         <div className="vs-tools">
           {onPopOut && (
             <button type="button" className="vs-tool" title={t("scope.popOut")} onClick={onPopOut}>
