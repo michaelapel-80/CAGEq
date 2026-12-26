@@ -11,7 +11,7 @@ import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
 import { useHdrScreen } from "./hdrScreen";
 import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
-import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
+import { foldSegments, LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
 import { type ParamsMigration, useTunableParams } from "./useTunableParams";
 import { APP_ZOOM_EVENT, beamScale, noteScopeTube } from "./appZoom";
 
@@ -38,9 +38,22 @@ export type ScopeEq = { filters: Band[]; preampDb: number; model: ResponseModel 
 // The graticule must NOT be drawn into the trail canvas, because the accumulator composites
 // additively: static, redrawn every frame, it would stack toward white. It has its own canvas below.
 
-/** Live-tunable render parameters (adjustable in the on-screen panel so tuning isn't a recompile).
- *  `rotate` picks orientation: off = raw X-Y (L→horizontal, R→vertical, mono = 45° diagonal — the
- *  view oscilloscope-music is authored for); on = rotated so mono is vertical, anti-phase horizontal. */
+/** How the two channels map to the screen:
+ *  - `xy`: raw X-Y (L→horizontal, R→vertical, mono = 45° diagonal — the view oscilloscope-music is
+ *    authored for).
+ *  - `rotated`: turned so mono is vertical, anti-phase horizontal. The whole signal square fits,
+ *    standing on its corner, so it is only 1/√2 the size of X-Y.
+ *  - `folded`: rotated, with the lower half turned onto the upper (`foldSegments`), at X-Y's
+ *    scale: a half circle √2 as wide as X-Y's square, so at the default scale the tube cuts off its
+ *    sides about where the L and R axes meet it. What that loses is side ((L − R) / 2) above
+ *    −3 dBFS, which no normal mix has; mono and either channel alone always fit. */
+const GEOMETRIES = ["xy", "rotated", "folded"] as const;
+type Geometry = (typeof GEOMETRIES)[number];
+/** How far below the middle zero sits when folded, in tube radii: centres the arc's height of √2. */
+const FOLDED_ZERO = Math.SQRT1_2;
+const GEOMETRY_LABELS: Record<Geometry, string> = { xy: "scope.geometryXy", rotated: "scope.geometryRotated", folded: "scope.geometryFolded" };
+
+/** Live-tunable render parameters (adjustable in the on-screen panel so tuning isn't a recompile). */
 type Params = {
   trailTau: number; // phosphor decay time constant (s) — time-based, so the trail is refresh-independent
   tail: number; // multiplies trailTau for *faint* content only — the long afterglow (see phosphor.ts)
@@ -60,7 +73,7 @@ type Params = {
   bloomWhite: number; // the bloom's colour, 0 the beam's hue to 1 white (phosphor.ts's setTone)
   hdr: boolean; // on an HDR screen, show light above white (hdrScreen.ts)
   hdrPeak: number; // how far above, times white (phosphor.ts's setCeiling)
-  rotate: boolean;
+  geometry: Geometry;
   invert: boolean; // undistort: inverse-filter the loopback back to the pre-EQ source image
   labels: boolean; // the graticule's L/R/M/S letters
 };
@@ -89,7 +102,7 @@ const DEFAULTS: Params = {
   bloomWhite: 0.2,
   hdr: true,
   hdrPeak: 4,
-  rotate: false,
+  geometry: "xy",
   invert: true,
   labels: true,
 };
@@ -99,15 +112,17 @@ const FALLBACK_GLOW_SCALE = 0.32 / 0.8;
 // Stored settings from before linear light (v1): glow, bloom and haze meant something else there
 // (encoded values, a thresholded bloom), so they take the new defaults. Version 2: contrast
 // relative to the trace's colour — linear-light settings (v1) brought along by
-// retuneForRelativeContrast.
+// retuneForRelativeContrast. Version 3: `geometry`, which was a `rotate` switch.
 const VECTORSCOPE_PARAMS_MIGRATION: ParamsMigration = {
-  version: 2,
-  migrate: (stored, from) =>
-    from < 1
+  version: 3,
+  migrate: (stored, from) => ({
+    ...(from < 1
       ? { ...stored, glow: DEFAULTS.glow, bloom: DEFAULTS.bloom, haze: DEFAULTS.haze }
       : from < 2
         ? retuneForRelativeContrast(stored, DEFAULTS.contrast)
-        : stored,
+        : stored),
+    geometry: stored.rotate === true ? "rotated" : "xy",
+  }),
 };
 const LABEL_ALPHA = 0.5;
 const REF_SIZE = 512; // beam width is authored against this tube size, then scaled
@@ -318,12 +333,31 @@ export function Vectorscope({
     ctx.strokeStyle = `rgba(${ar},${ag},${ab},${params.gridAlpha})`;
     ctx.lineWidth = Math.max(1, S / REF_SIZE);
     ctx.beginPath();
-    ctx.arc(c, c, R, 0, Math.PI * 2);
-    ctx.moveTo(c, c - R);
-    ctx.lineTo(c, c + R);
-    ctx.moveTo(c - R, c);
-    ctx.lineTo(c + R, c);
-    if (!params.rotate) {
+    if (params.geometry === "folded") {
+      // Side along the baseline, one channel alone along a diagonal, mono straight up. The arc is
+      // mono at 0 dBFS; one channel alone is at 0 dBFS at its tick. The whole half circle, cut off by
+      // the tube like the trace: a smaller scale brings its sides back.
+      const y = c + R * FOLDED_ZERO;
+      const d = R / SQRT2;
+      const tick = R * 0.02;
+      ctx.arc(c, y, R * SQRT2, Math.PI, 0);
+      ctx.closePath();
+      ctx.moveTo(c, y);
+      ctx.lineTo(c, y - R * SQRT2);
+      for (const side of [-1, 1]) {
+        ctx.moveTo(c, y);
+        ctx.lineTo(c + side * R, y - R);
+        ctx.moveTo(c + side * (d - tick), y - d - tick);
+        ctx.lineTo(c + side * (d + tick), y - d + tick);
+      }
+    } else {
+      ctx.arc(c, c, R, 0, Math.PI * 2);
+      ctx.moveTo(c, c - R);
+      ctx.lineTo(c, c + R);
+      ctx.moveTo(c - R, c);
+      ctx.lineTo(c + R, c);
+    }
+    if (params.geometry === "xy") {
       // Raw X-Y: mono runs the 45° diagonal — draw it as a guide — and anti-phase (side) the
       // other one, which also balances the graticule (the rotated view's cross is the same pair
       // of axes, turned).
@@ -340,7 +374,13 @@ export function Vectorscope({
     ctx.font = `${Math.round(S * 0.045)}px system-ui, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    if (params.rotate) {
+    if (params.geometry === "folded") {
+      // Above the arc, where there's room.
+      const y = c + R * FOLDED_ZERO;
+      ctx.fillText("M", c, y - R * 1.5);
+      ctx.fillText("L", c - R * 0.93, y - R * 1.16);
+      ctx.fillText("R", c + R * 0.93, y - R * 1.16);
+    } else if (params.geometry === "rotated") {
       ctx.fillText("M", c, c - R * 0.9);
       ctx.fillText("L", c - R * 0.6, c - R * 0.6);
       ctx.fillText("R", c + R * 0.6, c - R * 0.6);
@@ -352,7 +392,7 @@ export function Vectorscope({
       ctx.fillText("M", c + d, c - d);
       ctx.fillText("S", c - d, c - d);
     }
-  }, [res, params.rotate, params.radiusFrac, params.gridAlpha, params.labels]);
+  }, [res, params.geometry, params.radiusFrac, params.gridAlpha, params.labels]);
 
   // The trace: this frame's beam is drawn into a scratch 2D canvas and handed to the phosphor
   // accumulator, which owns the decay and the additive composite (see phosphor.ts — half-float
@@ -414,7 +454,7 @@ export function Vectorscope({
     // The fallback's last position, carried the same way.
     let prevX = NaN;
     let prevY = NaN;
-    // The one segment of a beam standing still at the centre — see the idle branch.
+    // The one segment of a beam standing still at zero — see the idle branch.
     const restSeg = new Float32Array(5);
 
 
@@ -432,7 +472,10 @@ export function Vectorscope({
       const S = cv.width;
       const c = S / 2;
       const R = S * p.radiusFrac;
-      const scale = p.rotate ? R / SQRT2 : R;
+      const turned = p.geometry !== "xy";
+      const folded = p.geometry === "folded";
+      const scale = p.geometry === "rotated" ? R / SQRT2 : R;
+      const cy = folded ? c + R * FOLDED_ZERO : c; // zero's height
       // The width it has inline at the design size, however much bigger the tube is on screen — a
       // maximised window, or the detached one (see `beamScale`).
       const lineWidth = Math.max(0.6, p.beam * (S / REF_SIZE) * beamScale(fillRef.current, sideRef.current));
@@ -481,7 +524,7 @@ export function Vectorscope({
       const fresh = take.slices;
       const idle = take.state === "idle";
       // A new run of the path when positions stop mapping to the screen as they did.
-      const key = `${S}:${scale}:${p.rotate}:${undistort}`;
+      const key = `${S}:${scale}:${p.geometry}:${undistort}`;
       if (key !== histKey || idle) {
         histKey = key;
         histN = 0;
@@ -489,7 +532,7 @@ export function Vectorscope({
         prevY = NaN;
       }
       if (idle) {
-        // Silence: the beam rests at the centre. The backend sends no samples while the endpoint is
+        // Silence: the beam rests at zero. The backend sends no samples while the endpoint is
         // silent, so deposit what a stream of zero samples would have — this frame's worth of them,
         // at one point — with a frame's dose (see the fresh-trace branch): the samples bring the
         // time, as real ones do.
@@ -497,9 +540,9 @@ export function Vectorscope({
           doseMult = windowDoseMult(dt, p.trailTau, TAU_REF);
           if (ctx) {
             ctx.fillStyle = `rgba(${ar},${ag},${ab},${p.glow * FALLBACK_GLOW_SCALE})`;
-            ctx.fillRect(c - lineWidth / 2, c - lineWidth / 2, lineWidth, lineWidth);
+            ctx.fillRect(c - lineWidth / 2, cy - lineWidth / 2, lineWidth, lineWidth);
           } else {
-            restSeg.set([c, c, c + MIN_SEG_PX, c, (energy * rate * dt) / MIN_SEG_PX]);
+            restSeg.set([c, cy, c + MIN_SEG_PX, cy, (energy * rate * dt) / MIN_SEG_PX]);
             phos.addSegments!({ data: restSeg, count: 1, width: lineWidth, rgb: [ar, ag, ab], round: true });
           }
         }
@@ -547,10 +590,10 @@ export function Vectorscope({
             if (undistort) {
               [l, r] = stepFadingInverse(iv!, l, r);
             }
-            const xp = p.rotate ? (r - l) / SQRT2 : l; // rotate −45°: L→up-left, R→up-right, mono→up
-            const yp = p.rotate ? (l + r) / SQRT2 : r;
+            const xp = turned ? (r - l) / SQRT2 : l; // rotate −45°: L→up-left, R→up-right, mono→up
+            const yp = turned ? (l + r) / SQRT2 : r;
             const px = c + xp * scale;
-            const py = c - yp * scale; // canvas y is down
+            const py = cy - yp * scale; // canvas y is down
             if (gpu) {
               if (histN === 0) {
                 for (let k = 0; k < LANCZOS_A - 1; k++) {
@@ -625,6 +668,15 @@ export function Vectorscope({
             histN -= d;
             nextJ -= d;
           }
+          if (folded) {
+            // After the path is worked out: the reconstruction needs it in one piece.
+            if (segData.length < 10 * segCount) {
+              const grown = new Float32Array(10 * segCount);
+              grown.set(segData.subarray(0, 5 * segCount));
+              segData = grown;
+            }
+            segCount = foldSegments(segData, segCount, c, cy, MIN_SEG_PX);
+          }
         }
         if (!ctx) {
           // Fully additive: every segment adds its energy, also where segments cross. The 2D path
@@ -646,21 +698,36 @@ export function Vectorscope({
           // decay-stall bug (a fast-beam line that never fully faded) — dropped now that half-float
           // storage fixed that stall at its source (see phosphor.ts), and with only VEL_BUCKETS
           // buckets to tune a cutoff across, it wasn't worth keeping as a tunable either.
+          if (folded) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, S, cy);
+            ctx.clip();
+          }
           for (let b = 0; b < VEL_BUCKETS; b++) {
             const count = bucketCount[b];
             if (count === 0) continue;
             ctx.strokeStyle = `rgba(${ar},${ag},${ab},${((p.glow * (b + 1)) / VEL_BUCKETS) * FALLBACK_GLOW_SCALE})`;
-            ctx.beginPath();
             const x0 = bucketX0[b];
             const y0 = bucketY0[b];
             const x1 = bucketX1[b];
             const y1 = bucketY1[b];
+            ctx.beginPath();
             for (let i = 0; i < count; i++) {
               ctx.moveTo(x0[i], y0[i]);
               ctx.lineTo(x1[i], y1[i]);
             }
             ctx.stroke();
+            if (!folded) continue;
+            // The lower half, clipped off above, turned onto the upper (see foldSegments).
+            ctx.beginPath();
+            for (let i = 0; i < count; i++) {
+              ctx.moveTo(2 * c - x0[i], 2 * cy - y0[i]);
+              ctx.lineTo(2 * c - x1[i], 2 * cy - y1[i]);
+            }
+            ctx.stroke();
           }
+          if (folded) ctx.restore();
         }
       }
 
@@ -814,10 +881,16 @@ export function Vectorscope({
               </div>
             </div>
             <div className="vs-tune-sep" />
-            <label className="vs-tune-row vs-tune-check" title={t("scope.rotateHint")}>
-              <span className="vs-tune-label">{t("scope.rotate")}</span>
-              <input name="vectorscope-rotate" type="checkbox" checked={params.rotate} onChange={(e) => set("rotate", e.currentTarget.checked)} />
-            </label>
+            <div className="vs-tune-row vs-tune-check" title={t("scope.geometryHint")}>
+              <span className="vs-tune-label">{t("scope.geometry")}</span>
+              <div className="pl-toggle vs-tune-seg">
+                {GEOMETRIES.map((g) => (
+                  <button key={g} type="button" className={params.geometry === g ? "on" : ""} aria-pressed={params.geometry === g} onClick={() => set("geometry", g)}>
+                    {t(GEOMETRY_LABELS[g])}
+                  </button>
+                ))}
+              </div>
+            </div>
             <label className="vs-tune-row vs-tune-check" title={t("scope.labelsHint")}>
               <span className="vs-tune-label">{t("scope.labels")}</span>
               <input name="vectorscope-labels" type="checkbox" checked={params.labels} onChange={(e) => set("labels", e.currentTarget.checked)} />
