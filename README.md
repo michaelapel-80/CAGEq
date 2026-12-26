@@ -79,7 +79,9 @@ screenshots and recordings don't capture that.
 By default, the oscilloscope, vectorscope, and spectrum analyzer don't show that raw capture —
 they inverse-filter it back to the pre-EQ source image ("undistort"), so e.g. steady pink noise
 still reads flat no matter how aggressive the correction is; each has its own toggle to switch to
-the raw post-EQ signal instead. The meters are the one exception and always show the real post-EQ
+the raw post-EQ signal instead. Streaming services turn loud masters down, so the oscilloscope and
+the vectorscope share a display gain that scales the picture back up, set by hand or riding the
+peaks; it never touches the sound. The meters are the one exception and always show the real post-EQ
 output, since that's what actually needs measuring for safety. Undistort can't undo a high-pass
 band, though: toward DC its response falls away so steeply that the lowest frequencies drop below
 the signal's resolution, and DC itself is gone entirely, so there is nothing left to invert. The
