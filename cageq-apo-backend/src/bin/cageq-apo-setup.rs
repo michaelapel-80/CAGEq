@@ -15,6 +15,7 @@
 //! cageq-apo-setup attach "{guid}"     # attach to one endpoint
 //! cageq-apo-setup detach "{guid}"     # and back off again
 //! cageq-apo-setup status              # what is set up right now (needs no elevation)
+//! cageq-apo-setup version             # the engine version `register` would install (likewise)
 //! ```
 
 use cageq_apo_backend::setup::{self, Action};
@@ -34,6 +35,12 @@ fn main() -> std::process::ExitCode {
 
     if args.first().map(String::as_str) == Some("status") {
         print_status(&mut out);
+        return out.finish(std::process::ExitCode::SUCCESS);
+    }
+
+    // For the app, see `setup::shipped_version`. The bare number `register` would record.
+    if args.first().map(String::as_str) == Some("version") {
+        out.line(&setup::APO_VERSION.to_string());
         return out.finish(std::process::ExitCode::SUCCESS);
     }
 

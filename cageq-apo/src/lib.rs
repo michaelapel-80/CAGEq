@@ -152,7 +152,7 @@ impl Drop for DenormalGuard {
 /// Compared against `install_dir()`'s own `CAGEqApo.version` marker file (written by
 /// `register`, read by `status` — see both their own docs) instead of the DLL's bytes, so
 /// staleness now means "an intentional version bump", not "recompiled".
-pub const APO_VERSION: u32 = 13;
+pub const APO_VERSION: u32 = 14;
 
 /// Per-instance state. One of these exists per APO instance (per endpoint, per mode),
 /// created at `LockForProcess` and destroyed at `UnlockForProcess`.
@@ -509,14 +509,14 @@ pub unsafe extern "C" fn cageq_apo_open_channel(
     let id = String::from_utf16_lossy(wide);
 
     apo.channel = channel::ControlChannel::create(&id);
-    // A freshly created section reads as `Unrecognised` until CAGEq publishes, so nothing is
-    // applied here; `applied_seq` starts at 0 and the first real publish will differ from it.
+    // Nothing is applied here: a new section holds nothing yet, and one CAGEq was still holding
+    // is read at the first buffer (see `control::adopt_block`).
     apo.applied_seq = 0;
     if let Some(ch) = apo.channel.as_ref() {
         // Publish the locked rate before anyone can write: the writer needs it to compute
         // coefficients, and a correction built for the wrong rate lands at the wrong
         // frequencies while looking perfectly healthy.
-        control::set_sample_rate(ch.block(), apo.cascade.sample_rate() as u32);
+        apo.applied_seq = ch.adopt(apo.cascade.sample_rate() as u32);
         control::set_build_stamp(ch.block());
     }
     match &apo.channel {

@@ -6,9 +6,9 @@
     build-apo.ps1 stages fresh binaries into src-tauri\apo\ for tauri.conf.json to bundle, but
     nothing rebuilds them automatically - see that script's own doc for why (the DLL needs the
     MSVC toolchain, so `tauri build` cannot just do it itself). Forgetting to re-run it after an
-    APO change ships a stale DLL that silently fails its own update check: `dll_current`
-    compares the staged ("shipped") copy against the installed one, and if neither was ever
-    refreshed they still match - just both wrong.
+    APO change ships a stale DLL: with APO_VERSION raised the app asks for an engine update that
+    the stale pair can't deliver (it refuses, see `shipped_version` in cageq-apo-backend), and
+    without it nobody notices at all.
 
     This is a filesystem mtime check, not a rebuild - cheap, and needs no MSVC toolchain, so it
     can run on every dev/build invocation without slowing either down.
@@ -61,9 +61,8 @@ $sourceNewest = $watch |
 if ($sourceNewest -and $sourceNewest -gt $stagedOldest) {
     Write-Warning ("[apo-staleness] cageq-apo / cageq-biquad / cageq-apo-backend / cageq-backend source is " +
         "newer than the staged DLL/setup helper in src-tauri\apo -- run " +
-        "cageq-app\scripts\build-apo.ps1 before shipping, or the in-app update check " +
-        "(dll_current) will not notice the new build either, since it compares the stale " +
-        "staged copy against itself.")
+        "cageq-app\scripts\build-apo.ps1 before testing the engine or shipping; until then the " +
+        "app can only install the old one.")
     if ($Block) { exit 1 }
 }
 exit 0

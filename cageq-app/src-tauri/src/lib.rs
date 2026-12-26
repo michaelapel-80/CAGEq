@@ -701,6 +701,15 @@ struct DeviceDto {
 /// every button fail.
 fn apo_helper_path(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
+    // Dev: what build-apo.ps1 staged last, not the copy of it beside the exe, which is only
+    // refreshed when the app itself is rebuilt.
+    #[cfg(debug_assertions)]
+    {
+        let staged = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("apo").join("cageq-apo-setup.exe");
+        if staged.exists() {
+            return Some(staged);
+        }
+    }
     let bundled = app
         .path()
         .resource_dir()
@@ -850,6 +859,13 @@ fn apo_setup_status(
     }
 }
 
+/// Why the engine isn't taking changes on `endpoint`, or `None` if it is. Asked while sound is
+/// playing there (`useChangesBlocked`); without any it means nothing.
+#[tauri::command(async)]
+fn engine_changes_blocked(endpoint: String) -> Option<String> {
+    cageq_apo_backend::setup::changes_blocked(&endpoint)
+}
+
 /// Perform one setup action, elevated. Raises exactly one UAC prompt.
 ///
 /// `action` is a command string as produced by `next_step` (`"open-gate"`,
@@ -867,6 +883,20 @@ fn apo_setup_run(app: tauri::AppHandle, action: String) -> Result<String, String
     let Some(helper) = apo_helper_path(&app) else {
         return Err("cageq-apo-setup.exe is missing from this installation".into());
     };
+    // Before the prompt: installing an outdated engine changes nothing, and the app would ask for
+    // the update again right after.
+    if action == Action::RegisterServer {
+        let shipped = setup::shipped_version(&helper);
+        if shipped != Some(setup::APO_VERSION) {
+            return Err(format!(
+                "The engine files that came with this build are outdated themselves (version {}, needed: {}), \
+                 so nothing was installed. {}",
+                shipped.map_or("unknown".into(), |v| v.to_string()),
+                setup::APO_VERSION,
+                if cfg!(debug_assertions) { "Run cageq-app\\scripts\\build-apo.ps1, then try again." } else { "Please reinstall CAGEq." },
+            ));
+        }
+    }
     match setup::run_elevated_at(&helper, &action) {
         Ok(text) => Ok(text),
         // Cancelling the prompt is an ordinary choice, not a failure to report as one.
@@ -2066,6 +2096,7 @@ pub fn run() {
             list_headphones,
             list_devices,
             apo_setup_status,
+            engine_changes_blocked,
             apo_setup_run,
             config_foreign_directives,
             disable_foreign_config,

@@ -87,6 +87,8 @@ type Props = {
       made here, such as an engine update, instead of keeping the pre-update answer until the
       device changes or the app restarts. */
   onStatus?: (status: ApoSetupStatus) => void;
+  /** Changes when a setup step ran outside this dialog (the notices' buttons): read again. */
+  setupRuns?: number;
 };
 
 // Windows playback rate, shown compactly (48 kHz, 44.1 kHz, 96 kHz…).
@@ -147,7 +149,7 @@ export function eqInSignalPath(status: ApoSetupStatus | null, eqapoEnabled: bool
   );
 }
 
-export default function ApoSetup({ endpointId, endpointName, sampleRate, eqapoEnabled, onOpenOutputSettings, onStatus }: Props) {
+export default function ApoSetup({ endpointId, endpointName, sampleRate, eqapoEnabled, onOpenOutputSettings, onStatus, setupRuns }: Props) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ApoSetupStatus | null>(null);
@@ -177,7 +179,7 @@ export default function ApoSetup({ endpointId, endpointName, sampleRate, eqapoEn
   // elsewhere (the elevated helper, or another CAGEq window) while the dialog was closed.
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, setupRuns]);
   // While open, keep polling rather than fetching once — `live_channel` is the reason: it's a
   // live heartbeat comparison (see the Rust side's `LiveChannelStatus`), so a one-shot fetch on
   // open would freeze whatever it happened to catch instead of letting someone watch it flip to

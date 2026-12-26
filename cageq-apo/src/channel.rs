@@ -164,15 +164,41 @@ impl ControlChannel {
         // created from the engine-supplied (always braced) id, and the channel would simply
         // never be found.
         let endpoint_id = &normalize_endpoint_id(endpoint_id)?;
-        let sd = SecurityDescriptor::from_sddl(CHANNEL_SDDL)?;
+        // Per endpoint: each has its own APO instance and its own correction.
+        Self::create_named(&format!("Global\\CAGEqApo_{endpoint_id}"))
+    }
+
+    /// [`Self::create`] for a full section name, so tests can use a `Local\` one, which needs no
+    /// privilege.
+    ///
+    /// Creating a section that already exists asks for full access to it, and audiodg's account
+    /// (LocalService) only has what [`CHANNEL_SDDL`] grants authenticated users. That happens
+    /// whenever CAGEq still holds the section of a stream that just closed. So a refusal means
+    /// "it's there": open it with the rights we do have. If it went away in between, create again.
+    fn create_named(name: &str) -> Option<ControlChannel> {
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        for _ in 0..3 {
+            match Self::try_create(name) {
+                Err(ERROR_ACCESS_DENIED) => {}
+                other => return other.ok(),
+            }
+            if let Ok(channel) = Self::open_named(name) {
+                return Some(channel);
+            }
+        }
+        None
+    }
+
+    /// One `CreateFileMappingW`; the Win32 error if it fails.
+    fn try_create(name: &str) -> Result<ControlChannel, u32> {
+        let sd = SecurityDescriptor::from_sddl(CHANNEL_SDDL).ok_or(0u32)?;
         let sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: sd.0,
             b_inherit_handle: 0,
         };
 
-        // Per endpoint: each has its own APO instance and its own correction.
-        let name = wide(&format!("Global\\CAGEqApo_{endpoint_id}"));
+        let name = wide(name);
         let size = std::mem::size_of::<ControlBlock>() as u32;
 
         // SAFETY: INVALID_HANDLE_VALUE (-1) requests a pagefile-backed section; `name` is
@@ -188,7 +214,7 @@ impl ControlChannel {
             )
         };
         if handle.is_null() {
-            return None;
+            return Err(unsafe { GetLastError() });
         }
         // Recorded before anything else can clobber it: ERROR_ALREADY_EXISTS here means we
         // attached to a section another APO instance already made, which is normal (audiodg
@@ -199,15 +225,16 @@ impl ControlChannel {
         // SAFETY: `handle` is a valid section of at least `size` bytes.
         let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
         if view.is_null() {
+            let err = unsafe { GetLastError() };
             unsafe { CloseHandle(handle) };
-            return None;
+            return Err(err);
         }
 
         // A freshly created section is zero-filled, which `control::try_read` reports as
         // `Unrecognised` — deliberately, so an unwritten block is never mistaken for a valid
         // "no filters" instruction. Nothing is initialised here: initialising it would mean
         // this side inventing a state CAGEq never published.
-        Some(ControlChannel { handle, view: view as *mut ControlBlock, existed })
+        Ok(ControlChannel { handle, view: view as *mut ControlBlock, existed })
     }
 
     /// Did `create` attach to a section that already existed, rather than making a new one?
@@ -232,7 +259,12 @@ impl ControlChannel {
         // created from the engine-supplied (always braced) id, and the channel would simply
         // never be found.
         let endpoint_id = &normalize_endpoint_id(endpoint_id).ok_or(0u32)?;
-        let name = wide(&format!("Global\\CAGEqApo_{endpoint_id}"));
+        Self::open_named(&format!("Global\\CAGEqApo_{endpoint_id}"))
+    }
+
+    /// [`Self::open`] for a full section name.
+    fn open_named(name: &str) -> Result<ControlChannel, u32> {
+        let name = wide(name);
         let size = std::mem::size_of::<ControlBlock>();
 
         // SAFETY: `name` is NUL-terminated.
@@ -267,6 +299,12 @@ impl ControlChannel {
         // and orders its stores so a concurrent reader sees a consistent block or none.
         let block = unsafe { &mut *self.view };
         crate::control::publish(block, preamp_db, coeffs, crossfade)
+    }
+
+    /// Take the section over for an engine locked at `hz`: see [`crate::control::adopt_block`].
+    pub fn adopt(&self, hz: u32) -> u32 {
+        // SAFETY: as in `publish`; a writer racing this is what the sequence count is for.
+        crate::control::adopt_block(unsafe { &mut *self.view }, hz)
     }
 
     /// The APO's heartbeat counter, so a writer can tell whether audio is actually being
@@ -375,5 +413,28 @@ mod tests {
         assert!(matches!(control::try_read(second.block(), &mut snap), ReadOutcome::Updated(_)));
         assert_eq!(snap.preamp_db, -9.0);
         assert_eq!(snap.band_count, 1);
+    }
+
+    /// The same with the rights audiodg has: LocalService gets only what [`CHANNEL_SDDL`] grants
+    /// authenticated users, as this test's own account does. While CAGEq still held the section of
+    /// a stream just closed, the next stream's engine was refused it and ran without a channel for
+    /// as long as it played: every live edit went nowhere (2026-12-26). A `Local\\` name, so it
+    /// needs no privilege and never skips.
+    #[test]
+    fn a_section_still_held_by_the_app_is_attached_to() {
+        let name = format!("Local\\CAGEqApoTest_{}", std::process::id());
+        let first = ControlChannel::create_named(&name).expect("create");
+        assert!(!first.attached_to_existing());
+        let stable = RawCoeffs { b0: 1.02, b1: -1.9, b2: 0.89, a1: -1.9, a2: 0.91 };
+        assert!(first.publish(-9.0, &[stable], false));
+
+        let second = ControlChannel::create_named(&name).expect("attach to the section the first still holds");
+        assert!(second.attached_to_existing());
+        let mut snap = Snapshot::default();
+        assert!(matches!(control::try_read(second.block(), &mut snap), ReadOutcome::Updated(_)));
+        assert_eq!(snap.preamp_db, -9.0);
+        // Both ways: the engine writes its verdict and heartbeat into it.
+        control::set_ack(second.block(), 2, control::ACK_APPLIED);
+        assert_eq!(control::ack(first.block()), (2, control::ACK_APPLIED));
     }
 }

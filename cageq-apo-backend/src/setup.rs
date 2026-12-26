@@ -157,6 +157,20 @@ fn installed_version() -> Option<u32> {
     parse_version_marker(&std::fs::read_to_string(installed_version_path()).ok()?)
 }
 
+pub use cageq_apo::APO_VERSION;
+
+/// The engine version the helper at `helper` would install, or `None` if it can't say (one built
+/// before it could be asked). The engine and its helper are built and shipped together, but apart
+/// from the app: `register` with an outdated pair "succeeds", and the app finds the engine as
+/// outdated as before, over and over.
+#[cfg(windows)]
+pub fn shipped_version(helper: &Path) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(helper).arg("version").creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    parse_version_marker(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// The parsing half of [`installed_version`], split out so it's testable without touching the
 /// filesystem — see its own test.
 fn parse_version_marker(text: &str) -> Option<u32> {
@@ -667,16 +681,40 @@ const HEARTBEAT_SAMPLE_WINDOW: std::time::Duration = std::time::Duration::from_m
 
 #[cfg(windows)]
 pub fn live_channel_status(endpoint_id: &str) -> LiveChannelStatus {
-    let Ok(channel) = cageq_apo::channel::ControlChannel::open(endpoint_id) else {
-        return LiveChannelStatus::NoChannel;
-    };
-    let before = channel.heartbeat();
+    // Opened twice, not held through the wait: engines up to version 13 can't get a channel for a
+    // new stream while anyone still holds the previous one's, and then ignore every live change
+    // until playback restarts.
+    let beat = || cageq_apo::channel::ControlChannel::open(endpoint_id).map(|c| c.heartbeat());
+    let Ok(before) = beat() else { return LiveChannelStatus::NoChannel };
     std::thread::sleep(HEARTBEAT_SAMPLE_WINDOW);
-    if channel.heartbeat() > before {
-        LiveChannelStatus::Processing
-    } else {
-        LiveChannelStatus::Stalled
+    match beat() {
+        Err(_) => LiveChannelStatus::NoChannel,
+        Ok(after) if after != before => LiveChannelStatus::Processing,
+        Ok(_) => LiveChannelStatus::Stalled,
     }
+}
+
+/// Why changes don't reach the engine on this endpoint, or `None` if they do. Only means something
+/// **while sound is playing there**: with nothing playing there is no engine to reach.
+///
+/// Pushing a change can't report this by itself: "no channel" and "no answer yet" are both normal
+/// with nothing playing, and count as applied.
+#[cfg(windows)]
+pub fn changes_blocked(endpoint_id: &str) -> Option<String> {
+    use cageq_apo::control;
+    let channel = match cageq_apo::channel::ControlChannel::open(endpoint_id) {
+        Ok(c) => c,
+        Err(2) => return Some("the engine has no control channel".into()),
+        Err(e) => return Some(format!("the control channel can't be opened (Windows error {e})")),
+    };
+    let seq = control::sequence(channel.block());
+    let (answered, _) = control::ack(channel.block());
+    (seq != answered).then(|| format!("the engine hasn't answered change {seq} (last answer: {answered})"))
+}
+
+#[cfg(not(windows))]
+pub fn changes_blocked(_endpoint_id: &str) -> Option<String> {
+    None
 }
 
 #[cfg(not(windows))]

@@ -467,6 +467,12 @@ impl CageqApoBackend {
         let refused = !published
             || cageq_apo::control::await_verdict(channel.block(), seq, VERDICT_WAIT)
                 == Some(cageq_apo::control::ACK_TOO_LOUD);
+        // The stream restarted at another rate meanwhile: what was published is for the old one, and
+        // the engine may already have dropped it (`adopt_block`). Once more, for the new rate.
+        if cageq_apo::control::sample_rate(channel.block()) != Some(rate) {
+            drop(channel);
+            return self.push_live(endpoint_id, cfg, allow_crossfade);
+        }
         // Vouch for the layout only if the engine took it; a refused push left the engine as it
         // was, which the next push then re-reads.
         if let Some(entry) = self.slots.lock().unwrap().get_mut(endpoint_id) {

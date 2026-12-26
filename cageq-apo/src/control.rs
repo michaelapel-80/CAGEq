@@ -248,6 +248,33 @@ pub fn sample_rate(block: &ControlBlock) -> Option<u32> {
     }
 }
 
+/// Take over a block for an engine locked at `hz`, and return the sequence number it should count
+/// as already seen.
+///
+/// A new block is all zeros: nothing published, so 0. One that was already there keeps its last
+/// correction (0, so the engine applies it), unless it was made for another rate: those
+/// coefficients would put every filter at the wrong frequency. They are dropped then, and the
+/// engine keeps the correction it computed from its config file. The sequence moves on so the
+/// writer sees that the block changed under it.
+///
+/// Called at lock time, before audio runs. The rate is stored first, so a writer publishing at the
+/// same moment can tell from it that it used the old one.
+pub fn adopt_block(block: &mut ControlBlock, hz: u32) -> u32 {
+    let before = block.sample_rate.swap(hz, Ordering::SeqCst);
+    if before == 0 || before == hz || sequence(block) == 0 {
+        return 0;
+    }
+    let writing = block.seq.load(Ordering::Relaxed) | 1;
+    block.seq.store(writing, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::Release);
+    // Volatile for the same reason as in `publish`.
+    unsafe { std::ptr::write_volatile(&mut block.magic, 0) };
+    let seq = writing.wrapping_add(1);
+    block.seq.store(seq, Ordering::Release);
+    set_ack(block, seq, ACK_APPLIED); // nothing is waiting to be applied
+    seq
+}
+
 /// Verdicts the APO reports back through [`ControlBlock::ack`].
 pub const ACK_APPLIED: u32 = 0;
 /// Structurally valid, but the combined chain would exceed the engine's loudness ceiling.
@@ -413,6 +440,34 @@ pub fn publish(block: &mut ControlBlock, preamp_db: f64, coeffs: &[RawCoeffs], c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new stream taking over a block the app still held keeps its correction, unless that was
+    /// made for another rate: then it's dropped, and the next publish works as usual.
+    #[test]
+    fn taking_over_a_block_keeps_its_correction_only_at_the_same_rate() {
+        let mut snap = Snapshot::default();
+        let mut b = zeroed();
+        assert_eq!(adopt_block(&mut b, 48_000), 0);
+        assert_eq!((sample_rate(&b), sequence(&b)), (Some(48_000), 0));
+        assert!(publish(&mut b, -6.0, &[stable()], false));
+
+        let seen = adopt_block(&mut b, 48_000);
+        assert_ne!(sequence(&b), seen, "same rate: the engine has to apply it");
+        assert!(matches!(try_read(&b, &mut snap), ReadOutcome::Updated(_)));
+
+        let before = sequence(&b);
+        let seen = adopt_block(&mut b, 96_000);
+        assert_eq!(sample_rate(&b), Some(96_000));
+        assert_eq!(sequence(&b), seen, "other rate: nothing left to apply");
+        assert_ne!(seen, before, "the writer has to see that the block changed");
+        assert_eq!(ack(&b), (seen, ACK_APPLIED));
+        assert_eq!(try_read(&b, &mut snap), ReadOutcome::Unrecognised);
+
+        assert!(publish(&mut b, -7.0, &[stable()], false));
+        assert_ne!(sequence(&b), seen);
+        assert!(matches!(try_read(&b, &mut snap), ReadOutcome::Updated(_)));
+        assert_eq!(snap.preamp_db, -7.0);
+    }
 
     /// The app can die in the middle of a publish, leaving the count odd. The next one repairs it.
     #[test]
