@@ -1906,22 +1906,7 @@ select:disabled {
   justify-content: center;
 }
 
-/* A just-added band flashes so the eye lands on the column that appeared. */
-.tg-col-flash {
-  animation: tgColFlash 0.9s ease-out;
-}
-@keyframes tgColFlash {
-  0% {
-    border-color: var(--tg, #4c8bf5);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--tg, #4c8bf5) 55%, transparent);
-  }
-  100% {
-    border-color: rgba(128, 128, 128, 0.3);
-    box-shadow: none;
-  }
-}
-
-/* The matching cue on the chart: a ring that expands and fades out from the new node. One
+/* A just-added band's cue on the chart (the grid's is gridMotion.ts): a ring that expands and fades out from the new node. One
    pass (~1s), comfortably inside the 1.5s highlight window so it never truncates mid-expand. */
 .eq-node-pulse {
   transform-box: fill-box;

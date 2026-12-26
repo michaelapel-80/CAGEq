@@ -3796,6 +3796,7 @@ function App() {
 
                         <ToneGrid
                           filters={activeBands}
+                          doc={`${activeSlot} ${activeStage}`}
                           disabled={dryActive}
                           accent={STAGE_COLOR[activeStage]}
                           focusIndex={newBand?.stage === activeStage && newBand.focusGrid ? newBand.idx : null}

@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { Band, expandTilts, FilterKind, HP_DEFAULT, HP_SLOPES, TILT_MAX_SLOPE } from "./biquad";
 import { fcHue, logNorm } from "./fcColor";
+import { useGridMotion } from "./gridMotion";
 import { ScrubNumber } from "./ScrubNumber";
 
 /**
@@ -34,6 +35,8 @@ export type ToneBand = Band & { fixed?: boolean; enabled?: boolean; macro?: stri
 
 export type ToneGridProps = {
   filters: ToneBand[];
+  /** Which bands these are (slot and stage): edits are animated, a switch to others isn't. */
+  doc?: string;
   disabled?: boolean;
   /** Presented, not editable (the AutoEq fit stage): every control is inert, the edit
    *  affordances (kind cycle, bypass, remove, add) drop out, but the strips stay full-contrast. */
@@ -165,6 +168,7 @@ function KindGlyph({ kind }: { kind: FilterKind }) {
 // bands or the grid's own state really changed.
 export const ToneGrid = memo(function ToneGrid({
   filters,
+  doc = "",
   disabled,
   readOnly,
   accent,
@@ -224,19 +228,17 @@ export const ToneGrid = memo(function ToneGrid({
   }
   const order = orderRef.current;
 
-  // A newly-added band (keyboard/Add path) is "born selected": scroll its column into view and
-  // flash it. Its Fc field additionally enters edit mode via `beginEditSignal` below, so a
+  // A newly-added band (keyboard/Add path) is "born selected": scroll its column into view (the
+  // outline is gridMotion.ts's). Its Fc field additionally enters edit mode via `beginEditSignal` below, so a
   // frequency can be typed at once (a plain focus wouldn't — the field is readOnly until then).
   // Keyed on the nonce so it re-fires per add; the storage index (= data-idx) survives the sort.
   const gridRef = useRef<HTMLDivElement>(null);
+  useGridMotion(gridRef, doc, filters, order);
   useEffect(() => {
     if (focusIndex == null) return;
     const col = gridRef.current?.querySelector<HTMLElement>(`[data-idx="${focusIndex}"]`);
     if (!col) return;
     col.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
-    col.classList.add("tg-col-flash");
-    const t = window.setTimeout(() => col.classList.remove("tg-col-flash"), 900);
-    return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusNonce]);
 
