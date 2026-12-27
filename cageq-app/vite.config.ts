@@ -10,6 +10,9 @@ export default defineConfig(async () => ({
   // The render workers (timeScopeWorker.ts) are ES modules: they import the WebAssembly module and
   // share code with the page, which the default classic-script bundle can't split.
   worker: { format: "es" as const },
+  // The page loads from disk, so one file of about 700 kB is fine (the default limit is 500, for the
+  // web). Still limited, to notice if a large package slips in.
+  build: { chunkSizeWarningLimit: 1000 },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
