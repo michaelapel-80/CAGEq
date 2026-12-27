@@ -104,7 +104,7 @@ const DEFAULTS: Params = {
   bloomWhite: 0.2,
   hdr: true,
   hdrPeak: 4,
-  geometry: "folded",
+  geometry: "xy",
   invert: true,
   labels: true,
 };
