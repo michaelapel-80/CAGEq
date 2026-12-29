@@ -86,9 +86,9 @@ pub const DIP_SECS: f64 = 0.010;
 pub const NOISE_BAND_OCTAVES: f64 = 1.0 / 12.0;
 /// The noise band's correlation between left and right: 1 (mono) up to the first frequency (Hz),
 /// easing in log frequency to [`NOISE_CORRELATION`] at the second. See [`noise_correlation`].
-/// Chosen by ear: 0.8 was already very spacious, 0.9 is just enough to leave the middle of the head.
+/// Chosen by ear: 0.8 was very spacious, and 0.98 is already enough to leave the middle of the head.
 const NOISE_WIDTH_HZ: (f64, f64) = (200.0, 1000.0);
-const NOISE_CORRELATION: f64 = 0.9;
+const NOISE_CORRELATION: f64 = 0.98;
 /// How far a restarted noise band's filter is run ahead before it's heard, in its own time
 /// constants (amplitude; the variance is then within e^-16 of steady), and the most it's allowed
 /// to cost (seconds of samples, computed at once in the render loop).
@@ -789,7 +789,9 @@ mod tests {
                 lr += l * r;
             }
             let got = lr / (ll * rr).sqrt();
-            assert!((got - noise_correlation(hz)).abs() < 0.03, "{hz} Hz: {got:.3}, not {:.3}", noise_correlation(hz));
+            // Judged as the part that differs: near 1, a fixed tolerance couldn't tell it from mono.
+            let (got, want) = (1.0 - got, 1.0 - noise_correlation(hz));
+            assert!((got / want - 1.0).abs() < 0.1, "{hz} Hz: {got:.4} short of mono, not {want:.4}");
         }
         let mut t = TunableTone::new(RATE, 1000.0);
         assert!((0..4800).all(|_| { let [l, r] = t.next(0.5); l == r }), "the sine isn't mono");
