@@ -13,7 +13,7 @@ import { frameClock } from "./frameClock";
 import { REST_MIN_MS, restLoop } from "./restLoop";
 import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./biquad";
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector, type TriggerSlope } from "./scopeTrigger";
-import type { Quiet, ScopeTake } from "./scopeClock";
+import type { Quiet, ScopeSlice, ScopeTake } from "./scopeClock";
 import { GAIN_SMOOTH_S, type Peak, PEAK_REPORT_MS, PeakFinder, PeakReport } from "./gainRider";
 import { createPhosphor, frameDoseMult, heldDoseMult, settleMs, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments, type TraceSweeps } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
@@ -97,7 +97,8 @@ const PEAK_READING_STALE_MS = 50;
 // last trace is drawn again, as a scope re-sweeping a steady signal would show it. Drawn only on
 // frames a window had arrived in, the Fast preset's 20 ms trail decayed in every gap: a steady
 // signal's brightness swung 20–26% RMS frame to frame (simulated against the old stream's
-// timing). Held up to TRACE_HOLD_MS; past that, or once the stream goes idle, the trace fades.
+// timing). Held up to TRACE_HOLD_MS; past that the trace fades. (With no stream at all
+// it runs on through silence: see `silence`.)
 const TRACE_HOLD_MS = 100;
 // Triggered, the picture can only change when a new trigger edge comes along — once per period of
 // whatever the trigger locks onto. Under a low sub-bass (the 18 Hz drop in a test jingle: a new
@@ -387,7 +388,14 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   // last ten seconds at once). `rollRate`: the stream's rate as last seen, for the silence fill.
   const roll = new RollScope();
   let rollRate = 48000;
-  let rollZeros = new Float32Array(0);
+  // Nothing playing: Windows sends a loopback nothing at all then. The scope runs on through silence
+  // instead, as a stream of zero samples would have it: a flat line, as a real scope's, and the
+  // counterpart of the vectorscope's resting dot.
+  let zeros = new Float32Array(0);
+  const silence = (n: number, rate: number): ScopeSlice => {
+    if (zeros.length < n) zeros = new Float32Array(n);
+    return { l: zeros, r: zeros, start: 0, n, rate, contiguous: true };
+  };
   // Roll's peak lines: each stream window's sample peak per lane (not the triggered lines'
   // K-th largest, see the attack below), logged at its position in the roll's sample count, so
   // the lines can show the highest one still on screen — they follow the picture, not a hold
@@ -434,14 +442,13 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     if (take.state === "idle") heldAt = -Infinity; // gone quiet: no trace to hold
     const rolling = !p.trigger;
     if (!rolling) roll.suspend();
-    // Nothing playing (Windows sends a loopback nothing at all then): roll on through silence, as
-    // a roll scope's flat line does, rather than freezing the last picture.
-    if (rolling && take.state === "idle") {
-      const n = Math.round(dt * rollRate);
-      if (rollZeros.length < n) rollZeros = new Float32Array(n);
-      roll.push(rollZeros, rollZeros, n, rollRate);
+    let fresh = take.slices;
+    if (take.state === "idle") {
+      if (rolling) {
+        const { l, r, n } = silence(Math.round(dt * rollRate), rollRate);
+        roll.push(l, r, n, rollRate);
+      } else if (fresh.length === 0) fresh = [silence(Math.max(1, Math.round(dt * rollRate)), rollRate)];
     }
-    const fresh = take.slices;
     const isNew = fresh.length > 0;
     // Computed up front (before drawing) when new data arrives, so the peak-hold attack below and
     // the trace path further down both read the identical (possibly undistorted) samples.
