@@ -38,6 +38,13 @@
 //! (a jump, a waveform switch) the filter is run ahead in the silence first and comes in already
 //! at its full, steady level.
 //!
+//! **The band has some width between the ears** ([`noise_correlation`]). The same noise on both
+//! sides sits at a point in the middle of the head; two independent noises are heard as just that,
+//! one at each ear. So two noises go out as mid and side, left `a·m + b·s` and right `a·m - b·s`
+//! with `a² + b² = 1`: that sets the correlation between the ears and leaves each ear's level
+//! exactly as it was. In the bass the band stays mono: it fluctuates only as fast as it is wide
+//! (~6 Hz at 100 Hz), and a difference that slow is heard as the noise drifting from side to side.
+//!
 //! (An alternating mode, probe / below / probe / above in bursts, was tried in `656cc52` and
 //! removed: by ear it didn't add much.)
 //!
@@ -77,6 +84,11 @@ pub const DIP_SECS: f64 = 0.010;
 /// band) was too broad by ear to place a narrow resonance; this still averages over enough
 /// frequencies not to move with the headphones' fit the way a sine does.
 pub const NOISE_BAND_OCTAVES: f64 = 1.0 / 12.0;
+/// The noise band's correlation between left and right: 1 (mono) up to the first frequency (Hz),
+/// easing in log frequency to [`NOISE_CORRELATION`] at the second. See [`noise_correlation`].
+/// Chosen by ear: 0.8 was already very spacious, 0.9 is just enough to leave the middle of the head.
+const NOISE_WIDTH_HZ: (f64, f64) = (200.0, 1000.0);
+const NOISE_CORRELATION: f64 = 0.9;
 /// How far a restarted noise band's filter is run ahead before it's heard, in its own time
 /// constants (amplitude; the variance is then within e^-16 of steady), and the most it's allowed
 /// to cost (seconds of samples, computed at once in the render loop).
@@ -178,6 +190,13 @@ fn rise(x: f64) -> f64 {
     0.5 * (1.0 - (PI * x.clamp(0.0, 1.0)).cos())
 }
 
+/// How alike the noise band's left and right are when centred on `hz`: 1 is mono, 0 unrelated.
+/// Mono in the bass and less so further up, the way a diffuse sound field reaches the two ears.
+pub fn noise_correlation(hz: f64) -> f64 {
+    let (lo, hi) = NOISE_WIDTH_HZ;
+    1.0 - (1.0 - NOISE_CORRELATION) * rise((hz / lo).ln() / (hi / lo).ln())
+}
+
 /// A fade out, a switch in the silence, and a fade back in (sample times).
 #[derive(Debug, Clone, Copy)]
 struct Dip {
@@ -218,11 +237,32 @@ impl Svf {
     }
 }
 
-/// The band-noise source: white noise through two identical SVF bandpasses.
+/// One noise: its white source and its two identical SVF bandpasses.
 #[derive(Debug, Clone)]
-struct BandNoise {
+struct Lane {
     rng: u32,
     stages: [Svf; 2],
+}
+
+impl Lane {
+    /// Uniform white noise in -1..1 (variance 1/3).
+    fn white(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        self.rng as f64 / u32::MAX as f64 * 2.0 - 1.0
+    }
+
+    /// `x` through the cascade, at [`BandNoise::coefficients`] (unity gain at the centre).
+    fn filter(&mut self, x: f64, (coef, k): ((f64, f64, f64), f64)) -> f64 {
+        self.stages.iter_mut().fold(x, |x, s| k * s.bandpass(x, coef))
+    }
+}
+
+/// The band-noise source: two independent noises in the same band, played as mid and side.
+#[derive(Debug, Clone)]
+struct BandNoise {
+    lanes: [Lane; 2],
     /// The band's edges as multiples of its centre: 2^(∓b/2).
     edges: (f64, f64),
 }
@@ -234,29 +274,24 @@ const CASCADE_3DB_QX: f64 = 0.643_594_252_905_582_6; // sqrt(√2 - 1)
 impl BandNoise {
     fn new() -> Self {
         let h = NOISE_BAND_OCTAVES / 2.0;
-        BandNoise { rng: 0x2545_f491, stages: [Svf::default(); 2], edges: (2f64.powf(-h), 2f64.powf(h)) }
+        let lane = |rng| Lane { rng, stages: [Svf::default(); 2] };
+        BandNoise { lanes: [lane(0x2545_f491), lane(0x9e37_79b9)], edges: (2f64.powf(-h), 2f64.powf(h)) }
     }
 
     /// Start afresh at `hz`: clear the old band's state, then run the filter ahead on its own noise
     /// until the new band is steady, so it isn't heard building up (see [`NOISE_PRIME_TAUS`]).
     fn prime(&mut self, hz: f64, rate: f64) {
-        self.stages = [Svf::default(); 2];
-        let (coef, k) = self.coefficients(hz, rate);
+        let coef = self.coefficients(hz, rate);
         // Each stage's amplitude time constant: Q/(π·fc), Q = 1/k.
-        let tau = 1.0 / (k * PI * hz);
+        let tau = 1.0 / (coef.1 * PI * hz);
         let n = (NOISE_PRIME_TAUS * tau).min(NOISE_PRIME_MAX_SECS) * rate;
-        for _ in 0..n as usize {
-            let w = self.white();
-            self.stages.iter_mut().fold(w, |x, s| k * s.bandpass(x, coef));
+        for lane in &mut self.lanes {
+            lane.stages = [Svf::default(); 2];
+            for _ in 0..n as usize {
+                let w = lane.white();
+                lane.filter(w, coef);
+            }
         }
-    }
-
-    /// Uniform white noise in -1..1 (variance 1/3).
-    fn white(&mut self) -> f64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 17;
-        self.rng ^= self.rng << 5;
-        self.rng as f64 / u32::MAX as f64 * 2.0 - 1.0
     }
 
     /// The stages' coefficients `(a1, a2, a3)` and damping `k` (= 1/Q) for a band at `hz`.
@@ -276,17 +311,23 @@ impl BandNoise {
         ((a1, g * a1, g * g * a1), k)
     }
 
-    /// `x` through the cascade centred on `hz` (unity gain at the centre).
-    fn filter(&mut self, x: f64, hz: f64, rate: f64) -> f64 {
-        let (coef, k) = self.coefficients(hz, rate);
-        self.stages.iter_mut().fold(x, |x, s| k * s.bandpass(x, coef))
+    /// The next sample of the band centred on `hz`, left and right, each at the RMS of a unit sine
+    /// (1/√2) whatever the correlation between them.
+    fn next(&mut self, hz: f64, rate: f64) -> [f64; 2] {
+        let r = noise_correlation(hz);
+        let scale = self.scale(hz, rate);
+        let [mid, side] = self.next_pair(hz, rate);
+        let (m, s) = (((1.0 + r) / 2.0).sqrt() * mid, ((1.0 - r) / 2.0).sqrt() * side);
+        [scale * (m + s), scale * (m - s)]
     }
 
-    /// The next sample of the band centred on `hz`, at the RMS of a unit sine (1/√2).
-    fn next(&mut self, hz: f64, rate: f64) -> f64 {
-        let white = self.white();
-        let y = self.filter(white, hz, rate);
-        y * self.scale(hz, rate)
+    /// The two independent noises' next samples, filtered but not scaled.
+    fn next_pair(&mut self, hz: f64, rate: f64) -> [f64; 2] {
+        let coef = self.coefficients(hz, rate);
+        self.lanes.each_mut().map(|lane| {
+            let w = lane.white();
+            lane.filter(w, coef)
+        })
     }
 
     /// What brings the filtered noise to the RMS of a unit sine.
@@ -453,8 +494,9 @@ impl TunableTone {
         if self.dip.is_none() { 1.0 } else { env }
     }
 
-    /// The next sample, at `target_gain` (glided; linear, clamped to >= 0).
-    pub fn next(&mut self, target_gain: f64) -> f64 {
+    /// The next sample, left and right, at `target_gain` (glided; linear, clamped to >= 0). A sine
+    /// is the same on both.
+    pub fn next(&mut self, target_gain: f64) -> [f64; 2] {
         let env = self.step_dip();
         while let Some(&p) = self.path.front() {
             if p.0 > self.now {
@@ -477,12 +519,12 @@ impl TunableTone {
 
         let hz = clamp_hz(self.log_hz[1].exp(), self.rate);
         let s = match self.wave {
-            Wave::Sine => (TAU * self.phase).sin(),
+            Wave::Sine => [(TAU * self.phase).sin(); 2],
             Wave::Noise => self.noise.next(hz, self.rate),
         };
         self.phase += hz / self.rate;
         self.phase -= self.phase.floor();
-        s * self.gain[1] * env
+        s.map(|s| s * self.gain[1] * env)
     }
 
     /// The frequency playing right now (Hz).
@@ -544,7 +586,7 @@ mod tests {
             for _ in 0..(RATE as usize / 2) {
                 t.next(0.5);
             }
-            let s: Vec<f64> = (0..RATE as usize).map(|_| t.next(0.5)).collect();
+            let s: Vec<f64> = (0..RATE as usize).map(|_| t.next(0.5)[0]).collect();
             let got = measured_hz(&s);
             assert!((cents((got / hz).ln())).abs() < 0.05, "{hz} Hz played as {got}");
         }
@@ -556,12 +598,12 @@ mod tests {
     #[test]
     fn no_retune_jumps_the_waveform() {
         let mut t = TunableTone::new(RATE, 100.0);
-        let mut prev = t.next(0.5);
+        let mut prev = t.next(0.5)[0];
         // Two jumps 15 ms apart on the audio clock: the second catches the first's dip fading
         // back in, which has to turn around from where its envelope is, not restart at full.
         t.retune(0.0, 2000.0);
         for _ in 0..(1.5 * DIP_SECS * RATE) as usize {
-            let s = t.next(0.5);
+            let s = t.next(0.5)[0];
             let bound = std::f64::consts::TAU * t.hz() * 0.5 / RATE * 1.05 + 1e-4;
             assert!((s - prev).abs() <= bound, "step {} > {bound} at {} Hz", (s - prev).abs(), t.hz());
             prev = s;
@@ -574,7 +616,7 @@ mod tests {
             t.retune(ms, target);
             let gain = if i % 2 == 0 { 0.5 } else { 0.05 };
             for _ in 0..(RATE as usize / 10) {
-                let s = t.next(gain);
+                let s = t.next(gain)[0];
                 let bound = std::f64::consts::TAU * t.hz() * 0.5 / RATE * 1.05 + 1e-4;
                 assert!((s - prev).abs() <= bound, "step {} > {bound} at {} Hz", (s - prev).abs(), t.hz());
                 prev = s;
@@ -594,7 +636,7 @@ mod tests {
         t.retune(1000.0, 1600.0);
         let mut samples = Vec::new();
         for _ in 0..((2.0 * DIP_SECS * RATE) as usize + 2) {
-            let s = t.next(0.5);
+            let s = t.next(0.5)[0];
             let hz = t.hz();
             let near = |f: f64| (hz / f - 1.0).abs() < 1e-9;
             assert!(near(100.0) || near(1600.0), "swept through {hz} Hz");
@@ -626,7 +668,7 @@ mod tests {
     #[test]
     fn fades_in_from_silence_and_out_to_it() {
         let mut t = TunableTone::new(RATE, 1000.0);
-        let first = t.next(0.5).abs();
+        let first = t.next(0.5)[0].abs();
         assert!(first < 1e-6, "first sample {first} isn't silent");
         for _ in 0..(RATE as usize / 10) {
             t.next(0.5);
@@ -650,7 +692,7 @@ mod tests {
         assert_eq!(clamp_hz(f64::NAN, RATE), 1000.0);
         let mut t = TunableTone::new(RATE, 1000.0);
         t.retune(f64::NAN, f64::INFINITY);
-        assert!(t.next(f64::NAN).is_finite());
+        assert!(t.next(f64::NAN)[0].is_finite());
     }
 
     #[test]
@@ -687,7 +729,10 @@ mod tests {
             for edge in [-0.5, 0.5] {
                 let f = f0 * 2f64.powf(edge * NOISE_BAND_OCTAVES);
                 let mut n = BandNoise::new();
-                let out: Vec<f64> = (0..RATE as usize).map(|i| n.filter((TAU * f * i as f64 / RATE).sin(), f0, RATE)).collect();
+                let out: Vec<f64> = (0..RATE as usize).map(|i| {
+                    let coef = n.coefficients(f0, RATE);
+                    n.lanes[0].filter((TAU * f * i as f64 / RATE).sin(), coef)
+                }).collect();
                 let db = 20.0 * (rms(&out[RATE as usize / 2..]) * 2f64.sqrt()).log10();
                 assert!((db + 3.0).abs() < 0.05, "{f0} Hz band at {f:.0} Hz: {db:.2} dB");
             }
@@ -702,12 +747,12 @@ mod tests {
     fn noise_matches_the_sine_rms() {
         for hz in [20.0, 100.0, 1000.0, 5000.0, 12_000.0, 16_000.0, 20_000.0] {
             let mut n = BandNoise::new();
-            let (coef, k) = n.coefficients(hz, RATE);
-            let tau = 1.0 / (k * PI * hz);
+            let coef = n.coefficients(hz, RATE);
+            let tau = 1.0 / (coef.1 * PI * hz);
             let mut energy = 0.0;
             for i in 0..((40.0 * tau).max(1.0) * RATE) as usize {
                 let x = if i == 0 { 1.0 } else { 0.0 };
-                let h = n.stages.iter_mut().fold(x, |x, s| k * s.bandpass(x, coef));
+                let h = n.lanes[0].filter(x, coef);
                 energy += h * h;
             }
             let var = energy / 3.0 * n.scale(hz, RATE).powi(2);
@@ -717,9 +762,75 @@ mod tests {
         // And end to end, where a measurement is quick enough: the noise source really has the
         // variance assumed.
         let mut t = noise_tone(8000.0);
-        let s: Vec<f64> = (0..8 * RATE as usize).map(|_| t.next(0.5)).skip(RATE as usize / 10).collect();
-        let db = 20.0 * (rms(&s) / (0.5 / 2f64.sqrt())).log10();
-        assert!(db.abs() < 0.3, "8 kHz band measured {db:+.2} dB off the sine");
+        let s: Vec<[f64; 2]> = (0..8 * RATE as usize).map(|_| t.next(0.5)).skip(RATE as usize / 10).collect();
+        for ear in 0..2 {
+            let one: Vec<f64> = s.iter().map(|s| s[ear]).collect();
+            let db = 20.0 * (rms(&one) / (0.5 / 2f64.sqrt())).log10();
+            assert!(db.abs() < 0.3, "8 kHz band, ear {ear}, measured {db:+.2} dB off the sine");
+        }
+    }
+
+    /// The ears get the intended correlation: identical in the bass, `NOISE_CORRELATION` in the
+    /// treble, and the sine always the same on both.
+    #[test]
+    fn noise_has_the_intended_width() {
+        assert_eq!(noise_correlation(20.0), 1.0);
+        assert_eq!(noise_correlation(NOISE_WIDTH_HZ.0), 1.0);
+        assert!((noise_correlation(20_000.0) - NOISE_CORRELATION).abs() < 1e-12);
+        let mut t = noise_tone(100.0);
+        assert!((0..RATE as usize).all(|_| { let [l, r] = t.next(0.5); l == r }), "bass isn't mono");
+        for hz in [500.0, 2000.0, 8000.0] {
+            let mut t = noise_tone(hz);
+            let (mut ll, mut rr, mut lr) = (0.0, 0.0, 0.0);
+            for _ in 0..60 * RATE as usize {
+                let [l, r] = t.next(0.5);
+                ll += l * l;
+                rr += r * r;
+                lr += l * r;
+            }
+            let got = lr / (ll * rr).sqrt();
+            assert!((got - noise_correlation(hz)).abs() < 0.03, "{hz} Hz: {got:.3}, not {:.3}", noise_correlation(hz));
+        }
+        let mut t = TunableTone::new(RATE, 1000.0);
+        assert!((0..4800).all(|_| { let [l, r] = t.next(0.5); l == r }), "the sine isn't mono");
+    }
+
+    /// How much a band's image drifts between the ears: the level difference (dB) and the time
+    /// difference (µs) over ~100 ms, about as fast as hearing follows a moving source, as RMS over
+    /// a minute. What the correlation's frequency range was chosen on. Run with
+    /// `cargo test --release -p cageq-monitor image_drift_table -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn image_drift_table() {
+        println!("Hz    | r played | level, time drift | at r {NOISE_CORRELATION} | at r 0");
+        for hz in [50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 700.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
+            let drift = |r: f64| {
+                let mut n = BandNoise::new();
+                n.prime(hz, RATE);
+                let (a, b) = (((1.0 + r) / 2.0).sqrt(), ((1.0 - r) / 2.0).sqrt());
+                let quarter = (RATE / (4.0 * hz)).round().max(1.0) as usize;
+                let mut past = vec![0.0; quarter];
+                let k = pole(0.1, RATE);
+                let (mut ll, mut rr, mut lr, mut lq) = (0.0, 0.0, 0.0, 0.0);
+                let (mut level, mut time, mut count) = (0.0, 0.0, 0.0);
+                for i in 0..60 * RATE as usize {
+                    let [m, s] = n.next_pair(hz, RATE);
+                    let (l, r) = (a * m + b * s, a * m - b * s);
+                    // The right ear a quarter period ago: its quadrature, for the phase between them.
+                    let q = std::mem::replace(&mut past[i % quarter], r);
+                    for (avg, x) in [(&mut ll, l * l), (&mut rr, r * r), (&mut lr, l * r), (&mut lq, l * q)] {
+                        *avg += k * (x - *avg);
+                    }
+                    if i > RATE as usize {
+                        level += (10.0 * (ll / rr).log10()).powi(2);
+                        time += (lq.atan2(lr) / (TAU * hz) * 1e6).powi(2);
+                        count += 1.0;
+                    }
+                }
+                format!("{:>5.1} dB {:>5.0} us", (level / count).sqrt(), (time / count).sqrt())
+            };
+            println!("{hz:>5} | {:.2} | {} | {} | {}", noise_correlation(hz), drift(noise_correlation(hz)), drift(NOISE_CORRELATION), drift(0.0));
+        }
     }
 
     /// A band started afresh comes in at its steady level, not building up over its (long) ring
@@ -736,9 +847,10 @@ mod tests {
                 if prime {
                     n.prime(hz, RATE);
                 } else {
-                    n.stages = [Svf::default(); 2];
+                    n.lanes[0].stages = [Svf::default(); 2];
+                    n.lanes[1].stages = [Svf::default(); 2];
                 }
-                sum += (0..first).map(|_| n.next(hz, RATE).powi(2)).sum::<f64>() / first as f64;
+                sum += (0..first).map(|_| n.next(hz, RATE)[0].powi(2)).sum::<f64>() / first as f64;
             }
             sum / trials as f64 / 0.5
         };
@@ -760,7 +872,7 @@ mod tests {
         let mut prev_wave = t.wave();
         let mut switched_at = None;
         for i in 0..(2.0 * DIP_SECS * RATE) as usize + 2 {
-            let s = t.next(0.5);
+            let s = t.next(0.5)[0];
             if t.wave() != prev_wave {
                 assert!(s.abs() < 1e-3, "switched at {s}");
                 switched_at = Some(i);

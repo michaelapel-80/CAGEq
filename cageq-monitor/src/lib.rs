@@ -965,10 +965,10 @@ mod windows_impl {
             for _ in 0..want {
                 // Same final ceiling as the generator's non-unsafe mode (-1 dBFS); the level
                 // itself is capped well below it by the caller.
-                let s = (tone.next(gain) as f32).clamp(-0.891, 0.891);
-                let bytes = s.to_le_bytes();
-                for _ in 0..channels {
-                    buf.extend_from_slice(&bytes);
+                let lr = tone.next(gain).map(|s| (s as f32).clamp(-0.891, 0.891).to_le_bytes());
+                // Left, right, and any further channels in turn (every one at the same level).
+                for c in 0..channels as usize {
+                    buf.extend_from_slice(&lr[c % 2]);
                 }
             }
             render.write_to_device(&buf, None)?;
