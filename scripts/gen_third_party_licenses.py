@@ -80,7 +80,8 @@ def rust_section():
     groups = {}
     for report in map(load, RUST_REPORTS):
         for lic in report["licenses"]:
-            text = lic["text"]
+            # A few crates ship theirs with Windows line endings, which would come out doubled.
+            text = lic["text"].replace("\r\n", "\n")
             g = groups.setdefault(text, {"name": lic["name"], "crates": set()})
             for u in lic["used_by"]:
                 pkg = u["crate"]
