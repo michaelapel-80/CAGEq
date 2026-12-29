@@ -1288,7 +1288,11 @@ select:disabled {
   left: 8px;
   display: flex;
   flex-direction: column;
-  gap: 0.32em;
+  /* On a large window the app's zoom (appZoom.ts) enlarges the text and sliders; the empty space
+     between the rows stays what it is in the default window. So a row is its text (1.15em) plus the
+     rest of the 24px with the zoom divided back out. Dividing the whole row looked squeezed. */
+  line-height: calc(1.15em + (24px - 1.15em) / var(--zoom-up, 1));
+  gap: calc(0.32em / var(--zoom-up, 1));
   min-width: 13em;
   padding: 0.5em 0.7em 0.6em;
   border-radius: 8px;

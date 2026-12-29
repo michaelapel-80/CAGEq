@@ -76,6 +76,8 @@ export function fitAppToWindow(app: HTMLElement): void {
   if (Math.abs(zoom - current) < ZOOM_EPSILON * current && Number(before) === current) zoom = current;
   app.style.zoom = String(zoom);
   current = zoom;
+  // For spacing that shouldn't grow along with the text on a large window (`.vs-tuning`).
+  app.style.setProperty("--zoom-up", String(Math.max(1, zoom)));
   if (app.style.zoom !== before) window.dispatchEvent(new Event(APP_ZOOM_EVENT));
 }
 
