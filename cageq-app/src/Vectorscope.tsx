@@ -536,6 +536,7 @@ export function Vectorscope({
       peakFinder.start(rate);
       const fresh = take.slices;
       const idle = take.state === "idle";
+      if (idle) peakFinder.reset(); // what's left of the last stream isn't the next one's
       // A new run of the path when positions stop mapping to the screen as they did.
       const key = `${S}:${scale}:${p.geometry}:${undistort}`;
       if (key !== histKey || idle) {

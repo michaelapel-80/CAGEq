@@ -439,7 +439,10 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
     }
 
     const take = env.take(now);
-    if (take.state === "idle") heldAt = -Infinity; // gone quiet: no trace to hold
+    if (take.state === "idle") {
+      heldAt = -Infinity; // gone quiet: no trace to hold
+      peakFinder.reset(); // nor a peak not reported yet
+    }
     const rolling = !p.trigger;
     if (!rolling) roll.suspend();
     let fresh = take.slices;

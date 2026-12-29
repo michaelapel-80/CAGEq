@@ -82,7 +82,12 @@ function connect() {
     if (!isMain) void emit("scope-gain-request");
   });
   if (!isMain) return;
-  meterStream.subscribe((m) => gate.push(m.momentary_lufs, performance.now()));
+  meterStream.subscribe((m) => {
+    if (m.signal) return gate.push(m.momentary_lufs, performance.now());
+    // No stream (a paused player that keeps its own open doesn't count): the next one starts afresh.
+    rider.forget();
+    gate.forget();
+  });
   void listen("scope-gain-request", send);
   void listen<Peak>("scope-peak", (e) => {
     const now = performance.now();

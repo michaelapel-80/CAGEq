@@ -43,6 +43,11 @@ export class LoudnessGate {
   private energy = 0; // the momentary loudness now
   private at = -Infinity;
 
+  /** The stream ended. */
+  forget() {
+    this.blocks = [];
+  }
+
   /** The momentary loudness (400 ms), as often as it comes. */
   push(lufs: number, now: number) {
     this.energy = 10 ** (lufs / 10);
@@ -142,6 +147,13 @@ export class GainRider {
     this.due = 0;
   }
 
+  /** The stream ended: its peaks say nothing about the next one. The gain stays where it is. */
+  forget() {
+    this.seconds = [];
+    this.inSecond = 0;
+    this.due = 0;
+  }
+
   /** The loudest peak held that isn't a glitch (see `Peak`), linear, or 0. */
   held(): number {
     const tops = this.seconds.map((s) => s.top).sort((a, b) => b - a);
@@ -163,15 +175,23 @@ export class GainRider {
   }
 }
 
+/** Without a peak for this long, the stream ended: just under the 300 ms after which the meter says so
+ *  (SILENCE_GAP in cageq-monitor). */
+const REPORT_GAP_MS = 250;
+
 /** Collects peaks into a report every so often; one that the gain takes over full scale goes at once,
  *  unless it may be a glitch. */
 export class PeakReport {
   private max = NO_PEAK;
   private sentAt = -Infinity;
+  private lastAt = -Infinity;
   constructor(private everyMs: number) {}
 
   /** The peak to report now, or null. `gain` is linear. */
   push(peak: Peak, gain: number, now: number): Peak | null {
+    // What was left when the stream ended doesn't go into the next one's.
+    if (now - this.lastAt > REPORT_GAP_MS) this.max = NO_PEAK;
+    this.lastAt = now;
     this.max = louder(this.max, peak);
     const over = gain > 1 && this.max.sure * gain > 1.001;
     if (!over && now - this.sentAt < this.everyMs) return null;
