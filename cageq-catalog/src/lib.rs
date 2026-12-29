@@ -16,6 +16,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
 pub use csv_parse::{parse_csv, CsvError};
 
 const GH_RAW: &str = "https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master";
@@ -70,22 +72,31 @@ fn percent_encode_segment(seg: &str) -> String {
 }
 
 pub(crate) fn http_get_binary(url: &str) -> Result<Vec<u8>, CatalogError> {
+    // Windows' TLS and its certificate store (see Cargo.toml).
+    let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
+    let failed = |e| CatalogError::Http { url: url.to_string(), source: Box::new(e) };
     let resp = ureq::get(url)
-        .set("User-Agent", "CAGEq")
-        .set("Accept", "application/vnd.github+json")
-        .timeout(HTTP_TIMEOUT)
+        .header("User-Agent", "CAGEq")
+        .header("Accept", "application/vnd.github+json")
+        .config()
+        .tls_config(tls)
+        .timeout_global(Some(HTTP_TIMEOUT))
+        // As an error, a status comes without its headers, and those tell a rate limit from the rest.
+        .http_status_as_error(false)
+        .build()
         .call()
-        .map_err(|e| match &e {
-            ureq::Error::Status(code, resp)
-                if *code == 429 || (*code == 403 && resp.header("x-ratelimit-remaining") == Some("0")) =>
-            {
-                let retry_after = resp.header("retry-after").or_else(|| resp.header("x-ratelimit-reset")).map(str::to_string);
-                CatalogError::RateLimited { url: url.to_string(), retry_after }
-            }
-            _ => CatalogError::Http { url: url.to_string(), source: Box::new(e) },
-        })?;
+        .map_err(failed)?;
+    let code = resp.status().as_u16();
+    if code >= 400 {
+        let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
+        if code == 429 || (code == 403 && header("x-ratelimit-remaining") == Some("0")) {
+            let retry_after = header("retry-after").or_else(|| header("x-ratelimit-reset")).map(str::to_string);
+            return Err(CatalogError::RateLimited { url: url.to_string(), retry_after });
+        }
+        return Err(failed(ureq::Error::StatusCode(code)));
+    }
     let mut buf = Vec::new();
-    resp.into_reader().read_to_end(&mut buf)?;
+    resp.into_body().into_reader().read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -166,4 +177,60 @@ fn sort_by_frequency(frequency: Vec<f64>, raw: Vec<f64>) -> (Vec<f64>, Vec<f64>)
     let mut pairs: Vec<(f64, f64)> = frequency.into_iter().zip(raw).collect();
     pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     pairs.into_iter().unzip()
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Answers one request with `reply`, whole, and returns what `http_get_binary` makes of it.
+    fn get(reply: &'static [u8]) -> Result<Vec<u8>, CatalogError> {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", server.local_addr().unwrap());
+        let answer = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+            }
+            conn.write_all(reply).unwrap();
+            String::from_utf8(request).unwrap().to_lowercase()
+        });
+        let result = http_get_binary(&url);
+        // GitHub refuses requests without a user agent.
+        assert!(answer.join().unwrap().contains("user-agent: cageq\r\n"));
+        result
+    }
+
+    #[test]
+    fn a_reply_is_its_body() {
+        assert_eq!(get(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_rate_limit_is_told_from_other_errors() {
+        let retry = |reply| match get(reply) {
+            Err(CatalogError::RateLimited { retry_after, .. }) => retry_after,
+            other => panic!("not a rate limit: {other:?}"),
+        };
+        assert_eq!(retry(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\n\r\n").as_deref(), Some("60"));
+        let used_up = b"HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1700000000\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(retry(used_up).as_deref(), Some("1700000000"));
+
+        for reply in [
+            &b"HTTP/1.1 403 Forbidden\r\nX-RateLimit-Remaining: 12\r\nContent-Length: 0\r\n\r\n"[..],
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found",
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(matches!(get(reply), Err(CatalogError::Http { .. })));
+        }
+    }
+
+    #[test]
+    fn a_reply_cut_short_is_an_error() {
+        assert!(get(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhello").is_err());
+    }
 }
