@@ -141,7 +141,7 @@
   "scope": {
     "gain": "Verstärkung für beide Scopes: bringt von Streamingdiensten leiser gestellte Musik auf ihren ursprünglichen Pegel zurück. Wird nicht gespeichert",
     "gainAuto": "Auto",
-    "gainAutoTitle": "Auto: hebt die Verstärkung an, bis die lauteste Spitze der letzten 10 s Vollaussteuerung erreicht, höchstens +12 dB",
+    "gainAutoTitle": "Auto: hebt die Verstärkung an, bis die lauteste Spitze der letzten 20 s Vollaussteuerung erreicht, höchstens +12 dB. Leise Passagen zählen nicht mit",
     "tune": "Abstimmung",
     "close": "Schließen",
     "popOut": "In separatem Fenster öffnen",

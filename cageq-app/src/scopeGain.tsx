@@ -1,8 +1,9 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { emit, listen } from "@tauri-apps/api/event";
-import { GainRider, PeakReport } from "./gainRider";
+import { GainRider, LoudnessGate, PeakReport } from "./gainRider";
 import { ScrubNumber } from "./ScrubNumber";
+import { meterStream } from "./streams";
 
 /**
  * One display gain for the time scope and the vectorscope, inline and popped out: streaming services
@@ -37,6 +38,9 @@ const subscribe = (f: () => void) => {
 
 /** The main window's rides the gain; a pop-out's only remembers its peaks for when Auto is switched on. */
 const rider = new GainRider();
+/** Fed from the main window's meter. It measures after the EQ, unlike the scopes; the gate only compares
+ *  its values with each other. */
+const gate = new LoudnessGate();
 const toMain = new PeakReport(250);
 
 function put(next: GainState) {
@@ -60,7 +64,7 @@ function ride() {
 /** What a scope drew: its peak, linear, before the gain. */
 export function reportScopePeak(peak: number) {
   const now = performance.now();
-  rider.push(peak, now);
+  rider.push(peak, now, gate.quiet(now));
   if (!state.auto) return;
   if (isMain) return ride();
   const p = toMain.push(peak, 10 ** (state.db / 20), now);
@@ -78,9 +82,11 @@ function connect() {
     if (!isMain) void emit("scope-gain-request");
   });
   if (!isMain) return;
+  meterStream.subscribe((m) => gate.push(m.momentary_lufs, performance.now()));
   void listen("scope-gain-request", send);
   void listen<number>("scope-peak", (e) => {
-    rider.push(e.payload, performance.now());
+    const now = performance.now();
+    rider.push(e.payload, now, gate.quiet(now));
     if (state.auto) ride();
   });
 }
