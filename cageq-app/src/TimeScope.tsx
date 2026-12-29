@@ -47,7 +47,7 @@ const DEFAULTS: Params = {
   hdr: true,
   hdrPeak: 4,
   speedDim: 1.0,
-  ease: 4,
+  ease: 6,
   undistort: true,
   msPerDivIdx: 4, // 5 ms/div × 10 = 50 ms
   trigger: true,
