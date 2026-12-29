@@ -60,17 +60,63 @@ export class LoudnessGate {
   }
 }
 
+/**
+ * A peak, linear and before the gain. `top` is the largest sample; `sure` the level that enough samples
+ * reach for it not to be a glitch, such as a click or what a lossy codec leaves around one: one of those
+ * would otherwise pull the gain down for the whole hold.
+ *
+ * `sure` alone reads real transients low, by 1.3 dB on average, so a `top` counts as well once
+ * CONFIRM_SECONDS different seconds of the hold reach it: music repeats its loud hits, a glitch stays
+ * alone. Two such seconds wouldn't do, as one glitch can fall into both: the scopes report it separately,
+ * a little apart. Together they leave the true peak typically 0.5 dB over full scale (median; 1.4 dB for
+ * the top 5% of the time), for 0.01 ms a second: measured on the 19 recordings.
+ */
+export type Peak = { top: number; sure: number };
+const NO_PEAK: Peak = { top: 0, sure: 0 };
+/** 10 samples at 48 kHz: over a click's, which is 1 to 5 wide once resampled. The peak lines ask for
+ *  five times as much (timeScopeRender.ts's PEAK_CONFIRM_MS). */
+const CONFIRM_S = 0.0002;
+const CONFIRM_SECONDS = 3;
+const louder = (a: Peak, b: Peak): Peak => ({ top: Math.max(a.top, b.top), sure: Math.max(a.sure, b.sure) });
+
+/** Finds the peak of the samples it's given, until it's reset. */
+export class PeakFinder {
+  private top = new Float64Array(0); // the largest samples, ascending
+
+  start(rate: number) {
+    const n = Math.max(1, Math.round(rate * CONFIRM_S));
+    if (this.top.length !== n) this.top = new Float64Array(n);
+  }
+
+  /** One sample frame's magnitude. */
+  add(x: number) {
+    const a = this.top;
+    if (!(x > a[0])) return;
+    let i = 1;
+    for (; i < a.length && a[i] < x; i++) a[i - 1] = a[i];
+    a[i - 1] = x;
+  }
+
+  peak(): Peak {
+    return { top: this.top[this.top.length - 1] ?? 0, sure: this.top[0] ?? 0 };
+  }
+
+  reset() {
+    this.top.fill(0);
+  }
+}
+
 export class GainRider {
-  private seconds: number[] = []; // each second's peak, the current one last
+  private seconds: Peak[] = []; // each second's, the current one last
   private inSecond = 0; // ms
   private lastAt = -Infinity;
   private due = 0; // dB the gain may still rise by
   private jump = true;
 
-  /** A peak, linear and before the gain, of what was drawn since the last one. `quiet`: in a quiet
-   *  passage (LoudnessGate), whose time doesn't count; its peaks do. */
-  push(peak: number, now: number, quiet = false) {
-    if (!(peak >= SILENCE)) return;
+  /** The peak of what was drawn since the last one. `quiet`: in a quiet passage (LoudnessGate), whose
+   *  time doesn't count; its peaks do. */
+  push(peak: Peak, now: number, quiet = false) {
+    if (!(peak.top >= SILENCE)) return;
     const gap = now - this.lastAt;
     this.lastAt = now;
     const dt = !quiet && gap > 0 && gap <= GAP_MS ? gap : 0;
@@ -78,11 +124,11 @@ export class GainRider {
     this.inSecond += dt;
     if (this.inSecond >= 1000 || this.seconds.length === 0) {
       this.inSecond %= 1000;
-      this.seconds.push(0);
+      this.seconds.push(NO_PEAK);
       if (this.seconds.length > HOLD_S + 1) this.seconds.shift();
     }
     const i = this.seconds.length - 1;
-    this.seconds[i] = Math.max(this.seconds[i], peak);
+    this.seconds[i] = louder(this.seconds[i], peak);
   }
 
   /** Auto was switched on: the first gain is the fitting one, without the slow rise. */
@@ -91,9 +137,10 @@ export class GainRider {
     this.jump = true;
   }
 
-  /** The loudest peak held, or 0. */
+  /** The loudest peak held that isn't a glitch (see `Peak`), linear, or 0. */
   held(): number {
-    return Math.max(0, ...this.seconds);
+    const tops = this.seconds.map((s) => s.top).sort((a, b) => b - a);
+    return Math.max(tops[CONFIRM_SECONDS - 1] ?? 0, ...this.seconds.map((s) => s.sure));
   }
 
   /** The gain to go to from `db`. */
@@ -112,19 +159,20 @@ export class GainRider {
   }
 }
 
-/** Collects peaks into a report every so often; one that the gain takes over full scale goes at once. */
+/** Collects peaks into a report every so often; one that the gain takes over full scale goes at once,
+ *  unless it may be a glitch. */
 export class PeakReport {
-  private max = 0;
+  private max = NO_PEAK;
   private sentAt = -Infinity;
   constructor(private everyMs: number) {}
 
   /** The peak to report now, or null. `gain` is linear. */
-  push(peak: number, gain: number, now: number): number | null {
-    this.max = Math.max(this.max, peak);
-    const over = gain > 1 && this.max * gain > 1.001;
+  push(peak: Peak, gain: number, now: number): Peak | null {
+    this.max = louder(this.max, peak);
+    const over = gain > 1 && this.max.sure * gain > 1.001;
     if (!over && now - this.sentAt < this.everyMs) return null;
     const m = this.max;
-    this.max = 0;
+    this.max = NO_PEAK;
     this.sentAt = now;
     return m;
   }

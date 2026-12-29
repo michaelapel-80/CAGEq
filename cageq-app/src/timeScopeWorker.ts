@@ -14,6 +14,7 @@ import { ScopeClock } from "./scopeClock";
 import { forEachNew, readScopeWindow, ringFromBuffer, skipToNow } from "./ringRead";
 import { startTimeScopeRender, type TimeScopeRenderer, type TimeScopeState } from "./timeScopeRender";
 import { frameGateWith } from "./frameGate";
+import type { Peak } from "./gainRider";
 
 /** From the component (TimeScope.tsx). */
 export type TimeScopeWorkerIn =
@@ -33,7 +34,7 @@ export type TimeScopeWorkerIn =
 
 /** To the component: a warning, for the page's console; the trace's peak (TimeScopeEnv); or a failure to
  *  start. */
-export type TimeScopeWorkerOut = { type: "warn"; text: string } | { type: "peak"; peak: number } | { type: "failed"; why: string };
+export type TimeScopeWorkerOut = { type: "warn"; text: string } | { type: "peak"; peak: Peak } | { type: "failed"; why: string };
 
 const post = (m: TimeScopeWorkerOut) => (self as unknown as Worker).postMessage(m);
 

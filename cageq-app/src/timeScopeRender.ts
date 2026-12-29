@@ -14,7 +14,7 @@ import { REST_MIN_MS, restLoop } from "./restLoop";
 import { type FadingInverse, retargetFadingInverse, stepFadingInverse } from "./biquad";
 import { detectorSample, findRisingEdge, triggerDetector, type TriggerDetector, type TriggerSlope } from "./scopeTrigger";
 import type { Quiet, ScopeTake } from "./scopeClock";
-import { GAIN_SMOOTH_S, PEAK_REPORT_MS, PeakReport } from "./gainRider";
+import { GAIN_SMOOTH_S, type Peak, PEAK_REPORT_MS, PeakFinder, PeakReport } from "./gainRider";
 import { createPhosphor, frameDoseMult, heldDoseMult, settleMs, spotSigma, substepWeights, type PhosphorCanvas, type TraceSegments, type TraceSweeps } from "./phosphor";
 import { ROLL_MS_PER_DIV_STEPS, RollScope } from "./rollScope";
 import { LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, lanczosWeights, LANCZOS_PHASES, MAX_PIECES, PIECE_PX } from "./beamPath";
@@ -283,8 +283,8 @@ export type TimeScopeEnv = {
   hidden: () => boolean;
   accent: readonly [number, number, number];
   frameDue: (now: number) => boolean;
-  /** The trace's peak now and then, linear and before the gain (scopeGain.tsx's Auto). */
-  onPeak: (peak: number) => void;
+  /** The trace's peak now and then (scopeGain.tsx's Auto). */
+  onPeak: (peak: Peak) => void;
   /** Where warnings go: a worker's console isn't the page's, so the worker forwards them. */
   warn?: (text: string) => void;
 };
@@ -301,6 +301,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
   let state: TimeScopeState = { ...init };
   let gain = state.gain;
   const peakReport = new PeakReport(PEAK_REPORT_MS);
+  const peakFinder = new PeakFinder();
   const resize = () => {
     for (const c of [cv, peakCv]) {
       if (c.width !== state.width) c.width = state.width;
@@ -487,7 +488,7 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
           outRBuf = new Float64Array(n);
         }
         const gainStep = 1 / (rate * GAIN_SMOOTH_S);
-        let blockMax = 0;
+        peakFinder.start(rate);
         outL = outLBuf;
         outR = outRBuf;
         for (let i = 0; i < n; i++) {
@@ -496,13 +497,16 @@ export function startTimeScopeRender(env: TimeScopeEnv, init: TimeScopeState): T
           if (undistort) {
             [l, r] = stepFadingInverse(iv!, l, r);
           }
-          blockMax = Math.max(blockMax, Math.abs(l), Math.abs(r));
+          peakFinder.add(Math.max(Math.abs(l), Math.abs(r)));
           gain += (state.gain - gain) * gainStep;
           outL[i] = l * gain;
           outR[i] = r * gain;
         }
-        const report = peakReport.push(blockMax, state.gain, now);
-        if (report !== null) env.onPeak(report);
+        const report = peakReport.push(peakFinder.peak(), state.gain, now);
+        if (report !== null) {
+          peakFinder.reset();
+          env.onPeak(report);
+        }
 
         // Feed the ring buffer: raw display samples plus a lowpass-filtered mono trigger-detector
         // value, one sample at a time so the filter's state stays continuous across windows (no

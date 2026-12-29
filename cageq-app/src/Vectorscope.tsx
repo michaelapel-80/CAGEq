@@ -10,7 +10,7 @@ import { pageHidden } from "./pageHidden";
 import { restLoop } from "./restLoop";
 import type { ScopeReader } from "./scopeClock";
 import { useHdrScreen } from "./hdrScreen";
-import { GAIN_SMOOTH_S, PEAK_REPORT_MS, PeakReport } from "./gainRider";
+import { GAIN_SMOOTH_S, PEAK_REPORT_MS, PeakFinder, PeakReport } from "./gainRider";
 import { reportScopePeak, ScopeGainTool, watchScopeGain } from "./scopeGain";
 import { accentRgb, backdropRgb, createPhosphor, retuneForRelativeContrast, settleMs, windowDoseMult } from "./phosphor";
 import { foldSegments, LANCZOS_A, LANCZOS_TAPS, lanczosAt, lanczosRow, MAX_PIECES, PIECE_PX } from "./beamPath";
@@ -289,6 +289,7 @@ export function Vectorscope({
   const gainRef = useRef(1); // the one set
   const drawnGainRef = useRef(1); // following it (GAIN_SMOOTH_S)
   const peakReportRef = useRef(new PeakReport(PEAK_REPORT_MS));
+  const peakFinderRef = useRef(new PeakFinder());
   useEffect(() => watchScopeGain((gain) => (gainRef.current = gain)), []);
 
   // Own the loopback scope-stream subscription (samples, a Channel-backed bus — see streams.ts
@@ -531,7 +532,8 @@ export function Vectorscope({
       const gainTo = gainRef.current;
       const gainStep = 1 / (rate * GAIN_SMOOTH_S);
       let gain = drawnGainRef.current;
-      let peak = 0;
+      const peakFinder = peakFinderRef.current;
+      peakFinder.start(rate);
       const fresh = take.slices;
       const idle = take.state === "idle";
       // A new run of the path when positions stop mapping to the screen as they did.
@@ -601,7 +603,7 @@ export function Vectorscope({
             if (undistort) {
               [l, r] = stepFadingInverse(iv!, l, r);
             }
-            peak = Math.max(peak, Math.abs(l), Math.abs(r));
+            peakFinder.add(Math.max(Math.abs(l), Math.abs(r)));
             gain += (gainTo - gain) * gainStep;
             l *= gain;
             r *= gain;
@@ -639,8 +641,11 @@ export function Vectorscope({
           }
         }
         drawnGainRef.current = gain;
-        const report = peakReportRef.current.push(peak, gainTo, now);
-        if (report !== null) reportScopePeak(report);
+        const report = peakReportRef.current.push(peakFinder.peak(), gainTo, now);
+        if (report !== null) {
+          peakFinder.reset();
+          reportScopePeak(report);
+        }
         if (!ctx) {
           // The beam's path between samples is the band-limited signal's (beamPath.ts), both axes
           // being band-limited signals: a piece per PIECE_PX of travel, each sample's energy

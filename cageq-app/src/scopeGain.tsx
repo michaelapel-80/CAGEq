@@ -1,7 +1,7 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { emit, listen } from "@tauri-apps/api/event";
-import { GainRider, LoudnessGate, PeakReport } from "./gainRider";
+import { GainRider, LoudnessGate, type Peak, PeakReport } from "./gainRider";
 import { ScrubNumber } from "./ScrubNumber";
 import { meterStream } from "./streams";
 
@@ -49,7 +49,7 @@ function put(next: GainState) {
   if (started) {
     rider.start(performance.now());
     if (isMain) ride();
-    else if (rider.held() > 0) void emit("scope-peak", rider.held());
+    else if (rider.held() > 0) void emit("scope-peak", { top: rider.held(), sure: rider.held() } satisfies Peak);
   }
   subs.forEach((f) => f());
 }
@@ -61,8 +61,8 @@ function ride() {
   send();
 }
 
-/** What a scope drew: its peak, linear, before the gain. */
-export function reportScopePeak(peak: number) {
+/** The peak of what a scope drew. */
+export function reportScopePeak(peak: Peak) {
   const now = performance.now();
   rider.push(peak, now, gate.quiet(now));
   if (!state.auto) return;
@@ -84,7 +84,7 @@ function connect() {
   if (!isMain) return;
   meterStream.subscribe((m) => gate.push(m.momentary_lufs, performance.now()));
   void listen("scope-gain-request", send);
-  void listen<number>("scope-peak", (e) => {
+  void listen<Peak>("scope-peak", (e) => {
     const now = performance.now();
     rider.push(e.payload, now, gate.quiet(now));
     if (state.auto) ride();
